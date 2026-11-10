@@ -9,18 +9,27 @@ import threading
 import time
 
 from okami_local.maps import MAGIC, TAGS, MAX_FRAME, decode_frame, iter_frames
+from .geometry import project_navigation
 
 
 class MapStream:
-    def __init__(self, host):
+    def __init__(self, host, recording=None):
         self.host = host
+        self.recording = Path(recording) if recording else None
+        self.recorded_bytes = 0
+        self.firmware_supported = False
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.thread = None
         self.socket = None
         self.info = {'connection': 'stopped', 'frames': 0, 'last_frame_at': None,
                      'last_map_at': None, 'version': None, 'map': None, 'error': None,
-                     'source': None, 'trajectory_points': 0}
+                     'source': None, 'trajectory_points': 0,
+                     'trajectory': None, 'cleaning_lines': None, 'recording_error': None}
+
+    def set_firmware_compatibility(self, supported):
+        with self.lock:
+            self.firmware_supported = bool(supported)
 
     def load_capture(self, path):
         path = Path(path)
@@ -60,10 +69,30 @@ class MapStream:
     def snapshot(self, include_cells=False):
         with self.lock:
             value = dict(self.info)
+            value['navigation'] = None
+            if self.firmware_supported and value['map'] and value['source'] == 'live':
+                trajectory, lines = value['trajectory'], value['cleaning_lines']
+                points = trajectory['points'] if trajectory and trajectory['source'] == 'live' else []
+                groups = lines['groups'] if lines and lines['source'] == 'live' else []
+                navigation = project_navigation(value['map']['metadata'], points, groups)
+                if navigation:
+                    navigation.update(received_at=trajectory['received_at'] if points else None,
+                                      source='live', trajectory_version=trajectory['version'] if points else None,
+                                      cleaning_version=lines['version'] if groups else None)
+                    if not include_cells:
+                        navigation.pop('points')
+                        navigation.pop('cleaning_groups')
+                    value['navigation'] = navigation
             if value['map']:
                 value['map'] = dict(value['map'])
+                value['map']['geometry_verified'] = value['navigation'] is not None
                 if not include_cells:
                     value['map'].pop('cells_base64', None)
+            for key, payload in (('trajectory', 'points'), ('cleaning_lines', 'groups')):
+                if value[key]:
+                    value[key] = dict(value[key])
+                    if not include_cells:
+                        value[key].pop(payload, None)
             return value
 
     def consume(self, raw):
@@ -74,7 +103,17 @@ class MapStream:
         with self.lock:
             self.info.update(frames=self.info['frames']+1, last_frame_at=now)
             if frame['kind'] == 'traj':
+                previous = self.info['trajectory']
+                if previous and previous['source'] == source and (
+                        len(frame['points']) < previous['count'] or
+                        (frame['points'] and previous['points'] and frame['points'][0] != previous['points'][0])):
+                    self.info['cleaning_lines'] = None
                 self.info['trajectory_points'] = len(frame['points'])
+                self.info['trajectory'] = {'points': frame['points'], 'received_at': now, 'source': source,
+                    'count': len(frame['points']), 'version': hashlib.sha256(repr(frame['points']).encode()).hexdigest()}
+            if frame['kind'] == 'cp':
+                self.info['cleaning_lines'] = {'groups': frame['groups'], 'received_at': now, 'source': source,
+                    'count': sum(map(len, frame['groups'])), 'version': hashlib.sha256(repr(frame['groups']).encode()).hexdigest()}
             if frame['kind'] == 'map':
                 width, height = frame['metadata_i32'][4:6]
                 cells = frame['cells_with_padding']
@@ -88,7 +127,15 @@ class MapStream:
                          'cell_values': sorted(set(cells)), 'geometry_verified': False})
 
     def run(self):
+        recording = None
         try:
+            if self.recording:
+                try:
+                    self.recording.parent.mkdir(parents=True, exist_ok=True)
+                    recording = self.recording.open('xb')
+                except OSError as error:
+                    with self.lock:
+                        self.info['recording_error'] = str(error)
             with self.lock:
                 self.info.update(connection='connecting', error=None)
             with socket.create_connection((self.host, 9999), timeout=5) as stream:
@@ -116,11 +163,25 @@ class MapStream:
                         if len(buffer) < size:
                             break
                         self.consume(bytes(buffer[:size]))
+                        if recording:
+                            try:
+                                if self.recorded_bytes + size > 64*1024*1024:
+                                    raise OSError('Достигнут предел записи 64 МиБ')
+                                recording.write(buffer[:size])
+                                recording.flush()
+                                self.recorded_bytes += size
+                            except OSError as error:
+                                recording.close()
+                                recording = None
+                                with self.lock:
+                                    self.info['recording_error'] = str(error)
                         del buffer[:size]
         except (OSError, ValueError) as error:
             with self.lock:
                 self.info.update(connection='error', error=str(error))
         finally:
+            if recording:
+                recording.close()
             self.socket = None
             # An idle MapSocketWriter can retain stale clients. A new attempt
             # is deliberate, never a loop that fills its accept backlog.

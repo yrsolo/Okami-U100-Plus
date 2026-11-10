@@ -18,6 +18,8 @@
  <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7Z"/></symbol>
  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
  <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 11 9-8 9 8M5 10v10h14V10M9 20v-7h6v7"/></symbol>
+ <symbol id="i-route" viewBox="0 0 24 24"><circle cx="5" cy="6" r="2"/><circle cx="19" cy="18" r="2"/><path d="M7 6h9a4 4 0 0 1 0 8H8a2 2 0 0 0 0 4h9"/></symbol>
+ <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></symbol>
 </defs></svg>
 <header class="topbar">
  <a class="brand" href="/" aria-label="Okami, главная"><span class="brand-mark"><i></i><i></i><i></i><i></i></span><span>okami<span class="brand-dot">.</span></span></a>
@@ -35,11 +37,13 @@
    <div class="map-heading"><div><h2>Карта помещения <span id="mapKind" class="subtle-tag">Ожидание</span></h2><p id="mapTimestamp">Ожидаем данные от робота</p></div><span class="map-indicator" id="mapIndicator"><i></i><span>Нет данных</span></span></div>
    <div id="mapViewport" class="map-viewport">
     <canvas id="mapCanvas" aria-label="Последняя полученная карта помещения"></canvas>
+    <div class="map-layers" aria-label="Слои карты"><button id="togglePath" aria-pressed="true"><svg><use href="#i-route"/></svg>Траектория</button><button id="toggleCoverage" aria-pressed="true" title="Полоса вокруг пути — оценка пройденной области">Пройдено</button><button id="followRobot" aria-pressed="false"><svg><use href="#i-target"/></svg>За роботом</button></div>
+    <div id="positionInfo" class="position-info" role="status">Ожидаем координаты</div>
     <div id="mapEmpty" class="map-empty"><div class="empty-map-icon"><svg><use href="#i-map"/></svg></div><h3>Карта ещё не получена</h3><p>Она появится здесь, когда робот передаст данные.</p></div>
     <div class="map-corner"><span class="corner-cross">+</span><span id="mapDimensions">Карта помещения</span></div>
     <div class="map-tools" aria-label="Инструменты карты"><button id="zoomIn" aria-label="Увеличить карту">+</button><button id="zoomOut" aria-label="Уменьшить карту">−</button><span></span><button id="fitMap" aria-label="Вписать карту в окно"><svg><use href="#i-fit"/></svg></button><button id="rotateMap" aria-label="Повернуть карту"><svg><use href="#i-turn"/></svg></button><button id="gridMap" aria-label="Показать или скрыть сетку" aria-pressed="true"><svg><use href="#i-grid"/></svg></button></div>
    </div>
-   <footer class="map-footer"><span><i class="legend-square"></i>Последний полученный растр</span><span id="mapFrameInfo">Поток карты не подключён</span><span class="map-hint">Колесо — масштаб · перетаскивание — перемещение</span></footer>
+   <footer class="map-footer"><span><i class="legend-square"></i>Карта</span><span class="route-legend">Путь</span><span class="coverage-legend" title="Оценка по траектории, не измерение качества уборки">Пройдено · оценка</span><span id="mapFrameInfo">Поток карты не подключён</span><span class="map-hint">Колесо — масштаб · перетаскивание — перемещение</span></footer>
   </section>
   <aside class="sidebar">
    <section class="robot-card"><div class="robot-card-top"><span class="eyebrow">OKAMI U100+</span><span id="robotOnline" class="tiny-status">Нет связи</span></div>

@@ -113,6 +113,7 @@ class Controller:
         value = self.transport.request('inspect')
         if not value.get('ok') or value.get('session') != self.session:
             raise RuntimeError('Сеанс помощника изменился')
+        self.maps.set_firmware_compatibility(value.get('compatible'))
         with self.lock:
             self.latest, self.received_at = value, time.time()
             state = value.get('telemetry', {})

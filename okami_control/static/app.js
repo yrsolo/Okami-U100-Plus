@@ -6,6 +6,7 @@ const waterNames = {0:'Средняя',1:'Высокая',2:'Низкая',3:'М
 let token = '', state = null, renderedVersion = null, image = null, zoom = 1, rotation = 0, pan = {x:0,y:0}, dragging = null;
 let selectedTab = 'classic', deepLoadedUrl = null;
 let commandSending = false, localCommand = null;
+let navigation = null, navigationSignature = null, showPath = true, showCoverage = true, follow = false, coverageImage = null;
 const actionNames = {clean:'Уборка',pause:'Пауза',dock:'На базу'};
 const commandStatuses = {pending:'Отправляем',sending:'Отправляем',queued:'Ожидаем состояние',confirmed:'Состояние подтверждено',rejected:'Команда отклонена',unknown:'Результат неизвестен'};
 const canvas = $('mapCanvas'), viewport = $('mapViewport'), context = canvas.getContext('2d');
@@ -37,7 +38,11 @@ function render(value){
  text('mapKind',hasMap?(live?'От робота':'Сохранённая'):'Ожидание');text('mapTimestamp',hasMap?'Получена '+new Date(map.last_map_at*1000).toLocaleString('ru-RU',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}):'Ожидаем данные от робота');
  $('mapIndicator').className='map-indicator'+(live&&connected&&map.connection==='connected'?' live':'');$('mapIndicator').lastElementChild.textContent=live?'Последняя полученная карта':hasMap?'Последняя сохранённая карта':'Нет данных';
  text('mapFrameInfo',map.connection==='connected'?`Получено кадров: ${map.frames}`:map.connection==='error'?'Канал карты недоступен':'Поток карты не подключён');
- if(hasMap){text('mapDimensions',`${map.map.width} × ${map.map.height} ячеек`);if(map.version!==renderedVersion)loadMap();}
+ if(hasMap){text('mapDimensions',`${map.map.width} × ${map.map.height} ячеек`);const signature=JSON.stringify([map.version,map.navigation?.trajectory_version,map.navigation?.cleaning_version]);if(signature!==navigationSignature)loadMap();}
+ const positionAt=map.navigation?.received_at,positionFresh=connected&&map.connection==='connected'&&positionAt&&Date.now()/1000-positionAt<6;
+ if(navigation&&map.navigation?.trajectory_version===navigation.trajectory_version)navigation.received_at=positionAt;
+ text('positionInfo',map.navigation?.position?(positionFresh?`Позиция по траектории · точек: ${map.trajectory_points}`:`Последняя позиция · ${ageOf(positionAt)}`):'Ожидаем координаты');
+ $('positionInfo').classList.toggle('position-stale',!positionFresh);draw();
  const event=value.events[0];text('lastEvent',event?.text||'Ожидаем первое подключение');text('lastEventTime',event?timeOf(event.at):'');
  const error=value.error; $('errorBanner').hidden=!error;if(error)text('errorBanner',error);
  renderDiagnostics(value);
@@ -75,23 +80,34 @@ function renderDiagnostics(value){const d=value.diagnostics,t=value.telemetry;co
  diagnosticRow(list,'Очереди связи',d?d.queues.map(q=>`${q.project}: ${q.available?q.messages+' сообщений':'недоступна'}`).join(' · '):'—');
  diagnosticRow(list,'Точек траектории',String(value.map.trajectory_points));
  diagnosticRow(list,'Счётчик площади (без единиц)',t?.available?String(t.clean_area_raw):'—');diagnosticRow(list,'Счётчик времени (без единиц)',t?.available?String(t.clean_time_raw):'—');
- diagnosticRow(list,'Ориентация и координаты карты','Ещё не привязаны к положению робота');
+ diagnosticRow(list,'Координаты карты',value.map.navigation?'Привязаны к растру U100+ 1.6.0':'Ожидаем подтверждённый поток');
+ diagnosticRow(list,'Положение робота','Последняя точка траектории; угол корпуса не передаётся');
  $('diagnosticsSummary').replaceChildren(list);text('rawDiagnostics',JSON.stringify({diagnostics:d,map:value.map,commands:value.commands},null,2));
  const events=value.events.map(event=>{const li=document.createElement('li'),when=document.createElement('time'),message=document.createElement('span');when.textContent=timeOf(event.at);message.textContent=event.text;li.append(when,message);return li;});$('eventsList').replaceChildren(...events);
 }
 let loadingMap=false;
 async function loadMap(){if(loadingMap)return;loadingMap=true;try{const data=await api('/api/map');if(!data.map)return;const {width,height,cells_base64}=data.map;const raw=atob(cells_base64);if(raw.length!==width*height)throw new Error('Карта повреждена');const offscreen=document.createElement('canvas');offscreen.width=width;offscreen.height=height;const ctx=offscreen.getContext('2d'),pixels=ctx.createImageData(width,height);
  for(let i=0;i<raw.length;i++){const v=raw.charCodeAt(i),p=i*4;if(v===128){pixels.data[p+3]=0;continue;}const shade=Math.max(0,Math.min(1,(v-45)/210));pixels.data[p]=Math.round(58+shade*191);pixels.data[p+1]=Math.round(83+shade*169);pixels.data[p+2]=Math.round(98+shade*155);pixels.data[p+3]=255;}
- ctx.putImageData(pixels,0,0);const firstImage=!image;image=offscreen;renderedVersion=data.version;$('mapEmpty').hidden=true;if(firstImage)fit();else draw();
+ ctx.putImageData(pixels,0,0);const firstImage=!image;image=offscreen;renderedVersion=data.version;navigation=data.navigation;navigationSignature=JSON.stringify([data.version,navigation?.trajectory_version,navigation?.cleaning_version]);buildCoverage(raw,width,height);$('mapEmpty').hidden=true;if(firstImage)fit();else draw();
  }catch(error){toast(error.message);}finally{loadingMap=false;}}
 function resize(){const ratio=window.devicePixelRatio||1;canvas.width=Math.round(viewport.clientWidth*ratio);canvas.height=Math.round(viewport.clientHeight*ratio);draw();}
-function fit(){zoom=1;pan={x:0,y:0};draw();}
-function draw(){const ratio=window.devicePixelRatio||1,w=viewport.clientWidth,h=viewport.clientHeight;context.setTransform(ratio,0,0,ratio,0,0);context.clearRect(0,0,w,h);if(!image)return;const swap=rotation%2!==0,iw=swap?image.height:image.width,ih=swap?image.width:image.height;const scale=Math.min((w-95)/iw,(h-80)/ih)*zoom;context.translate(w/2+pan.x,h/2+pan.y);context.rotate(rotation*Math.PI/2);context.imageSmoothingEnabled=false;context.shadowColor='#2b425318';context.shadowBlur=12;context.drawImage(image,-image.width*scale/2,-image.height*scale/2,image.width*scale,image.height*scale);}
+function fit(){zoom=1;pan={x:0,y:0};follow=false;$('followRobot').setAttribute('aria-pressed','false');draw();}
+function pathLine(ctx,points){let previous=null;ctx.beginPath();for(const point of points||[]){if(!point){previous=null;continue;}if(previous&&Math.hypot(point[0]-previous[0],point[1]-previous[1])<=20)ctx.lineTo(...point);else ctx.moveTo(...point);previous=point;}ctx.stroke();}
+function buildCoverage(raw,width,height){coverageImage=null;if(!navigation)return;const layer=document.createElement('canvas');layer.width=width;layer.height=height;const ctx=layer.getContext('2d');ctx.lineCap='round';ctx.lineJoin='round';ctx.strokeStyle='#64b7a5';ctx.lineWidth=6;pathLine(ctx,navigation.points);
+ ctx.strokeStyle='#369b81';ctx.lineWidth=3;for(const group of navigation.cleaning_groups||[]){ctx.beginPath();for(const [x,y,xx,yy] of group){ctx.moveTo(x,y);ctx.lineTo(xx,yy);}ctx.stroke();}
+ const mask=document.createElement('canvas');mask.width=width;mask.height=height;const maskCtx=mask.getContext('2d'),pixels=maskCtx.createImageData(width,height);for(let i=0;i<raw.length;i++)pixels.data[i*4+3]=raw.charCodeAt(i)>128?255:0;maskCtx.putImageData(pixels,0,0);ctx.globalCompositeOperation='destination-in';ctx.drawImage(mask,0,0);coverageImage=layer;}
+function draw(){const ratio=window.devicePixelRatio||1,w=viewport.clientWidth,h=viewport.clientHeight;context.setTransform(ratio,0,0,ratio,0,0);context.clearRect(0,0,w,h);if(!image)return;const swap=rotation%2!==0,iw=swap?image.height:image.width,ih=swap?image.width:image.height,scale=Math.min((w-95)/iw,(h-80)/ih)*zoom;
+ const angle=rotation*Math.PI/2,position=navigation?.position;
+ let offset=pan;if(follow&&position){const dx=(position[0]-image.width/2)*scale,dy=(position[1]-image.height/2)*scale;offset={x:-dx*Math.cos(angle)+dy*Math.sin(angle),y:-dx*Math.sin(angle)-dy*Math.cos(angle)};}
+ context.translate(w/2+offset.x,h/2+offset.y);context.rotate(angle);context.scale(scale,scale);context.translate(-image.width/2,-image.height/2);context.imageSmoothingEnabled=false;context.drawImage(image,0,0);
+ context.save();context.beginPath();context.rect(0,0,image.width,image.height);context.clip();if(showCoverage&&coverageImage){context.globalAlpha=.28;context.drawImage(coverageImage,0,0);context.globalAlpha=1;}if(showPath&&navigation){context.strokeStyle='#38a28c';context.lineWidth=1.8/scale;context.lineCap='round';context.lineJoin='round';pathLine(context,navigation.points);}
+ if(position){const at=navigation.received_at,fresh=state?.connection==='connected'&&!state.stale&&state.map.connection==='connected'&&at&&Date.now()/1000-at<6;context.globalAlpha=fresh?1:.5;const r=Math.max(3.4,10/scale);context.fillStyle='#ffffff';context.strokeStyle=fresh?'#268f79':'#81969d';context.lineWidth=2/scale;context.beginPath();context.arc(...position,r,0,Math.PI*2);context.fill();context.stroke();context.fillStyle=fresh?'#268f79':'#81969d';context.beginPath();context.arc(position[0],position[1],r*.28,0,Math.PI*2);context.fill();context.globalAlpha=1;}context.restore();}
 function changeZoom(factor){zoom=Math.max(.25,Math.min(8,zoom*factor));draw();}
 $('zoomIn').onclick=()=>changeZoom(1.25);$('zoomOut').onclick=()=>changeZoom(.8);$('fitMap').onclick=fit;$('rotateMap').onclick=()=>{rotation=(rotation+1)%4;fit();};
 $('gridMap').onclick=()=>{const hidden=viewport.classList.toggle('no-grid');$('gridMap').setAttribute('aria-pressed',String(!hidden));};
+ $('togglePath').onclick=()=>{showPath=!showPath;$('togglePath').setAttribute('aria-pressed',String(showPath));draw();};$('toggleCoverage').onclick=()=>{showCoverage=!showCoverage;$('toggleCoverage').setAttribute('aria-pressed',String(showCoverage));draw();};$('followRobot').onclick=()=>{follow=!follow;$('followRobot').setAttribute('aria-pressed',String(follow));if(!follow)pan={x:0,y:0};draw();};
 canvas.addEventListener('wheel',event=>{event.preventDefault();changeZoom(event.deltaY<0?1.1:1/1.1);},{passive:false});
-canvas.addEventListener('pointerdown',event=>{dragging={x:event.clientX,y:event.clientY,px:pan.x,py:pan.y};canvas.setPointerCapture(event.pointerId);canvas.classList.add('dragging');});
+canvas.addEventListener('pointerdown',event=>{follow=false;$('followRobot').setAttribute('aria-pressed','false');dragging={x:event.clientX,y:event.clientY,px:pan.x,py:pan.y};canvas.setPointerCapture(event.pointerId);canvas.classList.add('dragging');});
 canvas.addEventListener('pointermove',event=>{if(dragging){pan={x:dragging.px+event.clientX-dragging.x,y:dragging.py+event.clientY-dragging.y};draw();}});
 for(const name of ['pointerup','pointercancel'])canvas.addEventListener(name,()=>{dragging=null;canvas.classList.remove('dragging');});
 new ResizeObserver(resize).observe(viewport);

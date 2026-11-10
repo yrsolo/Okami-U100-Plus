@@ -13,6 +13,7 @@ from okami_control.ledger import CommandLedger
 from okami_control.map_stream import MapStream
 from okami_control.server import create_server
 from okami_control.modules import ModuleDirectory
+from okami_control.geometry import raster_point, project_navigation
 
 FIXTURES = json.loads((Path(__file__).parent / 'fixtures/map-serializer-fixtures.json').read_text())
 
@@ -170,6 +171,26 @@ class ControllerTests(unittest.TestCase):
 
 
 class MapStateTests(unittest.TestCase):
+    def test_coordinates_require_compatible_firmware_and_keep_arrays_out_of_state(self):
+        stream = MapStream('192.168.1.50')
+        stream.store_frame({'kind': 'map', 'metadata_i32': (0, 0, 2, 2, 4, 4),
+                            'cells_with_padding': bytes([255]*16)}, 1, 'live')
+        stream.store_frame({'kind': 'traj', 'points': [(0., 0.)]}, 2, 'live')
+        self.assertIsNone(stream.snapshot(True)['navigation'])
+        stream.set_firmware_compatibility(True)
+        self.assertEqual(stream.snapshot(True)['navigation']['position'], (1., 1.))
+        self.assertNotIn('points', stream.snapshot()['trajectory'])
+        self.assertNotIn('points', stream.snapshot()['navigation'])
+        self.assertTrue(stream.snapshot()['map']['geometry_verified'])
+
+    def test_new_trajectory_replaces_old_path_and_clears_old_cleaning_lines(self):
+        stream = MapStream('192.168.1.50')
+        stream.store_frame({'kind': 'traj', 'points': [(0., 0.), (1., 1.)]}, 1, 'live')
+        stream.store_frame({'kind': 'cp', 'groups': [[(0., 0., 1., 1.)]]}, 2, 'live')
+        stream.store_frame({'kind': 'traj', 'points': [(3., 3.)]}, 3, 'live')
+        self.assertEqual(stream.snapshot(True)['trajectory']['points'], [(3., 3.)])
+        self.assertIsNone(stream.snapshot()['cleaning_lines'])
+
     def test_raster_padding_is_not_exposed_as_cells(self):
         stream = MapStream('192.168.1.50')
         stream.consume(bytes.fromhex(FIXTURES['packets']['map'][0]))
@@ -194,6 +215,27 @@ class MapStateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             stream.store_frame({'kind': 'map', 'metadata_i32': (0,0,0,0,100,100),
                                 'cells_with_padding': b'1234'}, time.time(), 'live')
+
+
+class GeometryTests(unittest.TestCase):
+    def test_reference_arm_transform_swaps_and_negates_axes(self):
+        # Reference global_transfarm_map_pose with origin=(72,105),
+        # height=164, resolution=.05, world=(.5,-1) returns (91,48).
+        metadata = (73, 82, 72, 59, 230, 164)
+        self.assertEqual(raster_point(metadata, (10., -20.)), (91., 48.))
+        shifted = (73, 82, 82, 64, 240, 174)
+        self.assertEqual(raster_point(shifted, (10., -20.)), (101., 53.))
+
+    def test_outside_pose_is_hidden_not_clamped_and_groups_remain_separate(self):
+        value = project_navigation((0, 0, 5, 5, 10, 10),
+            [(0., 0.), (100., 100.)], [[(0., 0., 1., 1.)], []])
+        self.assertEqual(value['points'], [(4., 4.), None])
+        self.assertIsNone(value['position'])
+        self.assertEqual(value['cleaning_groups'], [[(4., 4., 3., 3.)], []])
+
+    def test_nonfinite_coordinates_are_rejected(self):
+        with self.assertRaises(ValueError):
+            raster_point((0, 0, 5, 5, 10, 10), (float('nan'), 0.))
 
 
 class DesktopHTTPTests(unittest.TestCase):
