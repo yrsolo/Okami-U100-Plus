@@ -8,7 +8,10 @@ version = "0.1.0"
 description = "Local SSH access and firmware documentation for Okami U100 Plus"
 requires-python = ">=3.11"
 license = "MIT"
-dependencies = ["paramiko==5.1.0", "boto3>=1.35,<2"]
+dependencies = ["paramiko==5.1.0"]
+
+[project.optional-dependencies]
+s3 = ["boto3>=1.35,<2"]
 
 [tool.setuptools.packages.find]
 include = ["okami_ssh*", "okami_local*"]

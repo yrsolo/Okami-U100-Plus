@@ -1,5 +1,5 @@
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from . import adb, cloud, crypto, ssh
+from . import adb, cloud, crypto, ssh, local_https
 from .config import LOCAL, ROOT, load, save, state as read_state
 
 
@@ -51,10 +51,11 @@ def restore_phone(config, mobile):
     raise RuntimeError("Phone restoration remains pending; run restore-phone")
 
 
-def bootstrap(config, state):
+def bootstrap(config, state, delivery=None):
     if state["post_attempted"]:
         raise ValueError("The provisioning POST is already recorded; no automatic repeat")
-    delivery = json.loads((LOCAL / "delivery.json").read_text(encoding="utf-8"))
+    if delivery is None:
+        delivery = json.loads((LOCAL / "delivery.json").read_text(encoding="utf-8"))
     if not delivery.get("verified") or (datetime.fromisoformat(delivery["expires_utc"]) - datetime.now(timezone.utc)).total_seconds() < 180:
         raise ValueError("Run upload to obtain a verified current delivery")
     wifi = adb.shell(config, ["cmd", "wifi", "status"])
@@ -114,6 +115,57 @@ def bootstrap(config, state):
     return {"installed": True, "restart_required": True, "next_action": "verify"}
 
 
+def prepare_keys(config):
+    result = crypto.prepare(config)
+    if os.name == 'nt':
+        identity = subprocess.run(['whoami'], capture_output=True, check=True, text=True).stdout.strip()
+        for name in ('client_rsa', 'bootstrap_rsa'):
+            subprocess.run(['icacls', str(LOCAL / name), '/inheritance:r', '/grant:r', identity + ':R'],
+                           check=True, capture_output=True)
+    return result
+
+
+def install_local(config):
+    if not (LOCAL / 'state.json').exists():
+        prepare_keys(config)
+    state = check_state(config)
+    if state.get('post_attempted'):
+        raise ValueError('One provisioning POST already recorded; preserve .local and inspect the result')
+    body = (LOCAL / 'bootstrap.sh').read_bytes()
+    if hashlib.sha256(body).hexdigest() != state['bootstrap_sha256']:
+        raise ValueError('The prepared bootstrap script changed')
+    with local_https.DeliveryServer(local_https.lan_address(config), int(config.get('local_server_port', 8443)),
+                                   body, state['filename'], state['token'], LOCAL) as server:
+        local_https.verify_download(server)
+        print(json.dumps({'local_https_ready': True, 'host': server.host, 'port': server.port,
+                          'aws_required': False}), file=sys.stderr, flush=True)
+        return bootstrap(config, state, {'url': server.url, 'verified': True,
+            'expires_utc': (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()})
+
+
+def doctor(config, use_s3=False):
+    subprocess.run([config['adb_path'], '-P', str(config['adb_server_port']), 'start-server'],
+                   check=True, capture_output=True)
+    adb.serial(config)
+    if use_s3:
+        cloud.client(config).head_bucket(Bucket=config['s3_bucket'])
+        return {'phone': True, 's3_bucket_access': True}
+    wifi = adb.shell(config, ['cmd', 'wifi', 'status'])
+    if 'Wifi is connected to "' + config['home_ssid'] + '"' not in wifi:
+        raise ValueError('For doctor, connect the USB phone to the home Wi-Fi first')
+    body = b'#!/bin/sh\nexit 0\n'
+    filename = 'okami-stage-' + hashlib.md5(body).hexdigest() + '.sh'
+    import secrets
+    with local_https.DeliveryServer(local_https.lan_address(config), int(config.get('local_server_port', 8443)),
+                                   body, filename, secrets.token_hex(16), LOCAL) as server:
+        local_https.verify_download(server)
+        try:
+            local_https.verify_download(server, adb.tcp(config, server.host, server.port, local_delivery=True))
+        except OSError:
+            raise RuntimeError('The phone cannot reach local HTTPS; allow Python on the private network in the firewall and check Wi-Fi client isolation') from None
+        return {'phone': True, 'local_https_from_phone': True, 'host': server.host, 'port': server.port}
+
+
 def verify(config, state):
     if not state.get("installed") or not state.get("boot_id_before_install"):
         raise ValueError("Complete bootstrap before verifying autostart")
@@ -166,24 +218,20 @@ def native_arguments(config, via_phone=False, rescue=False):
 
 def main():
     parser = argparse.ArgumentParser(description="Okami U100+ key-only persistent SSH")
-    parser.add_argument("action", choices=("doctor", "prepare", "upload", "bootstrap", "verify", "cleanup", "shell", "run", "info", "restore-phone"))
+    parser.add_argument("action", choices=("doctor", "prepare", "install-local", "upload", "bootstrap", "verify", "cleanup", "shell", "run", "info", "restore-phone"))
     parser.add_argument("file", nargs="?", type=Path)
     parser.add_argument("--via-phone", action="store_true")
     parser.add_argument("--rescue", action="store_true")
+    parser.add_argument('--s3', action='store_true', help='Check optional S3 delivery with doctor')
     args = parser.parse_args()
-    config = load(require_setup=args.action in ("doctor", "prepare", "upload", "bootstrap", "cleanup", "restore-phone"))
+    config = load(require_setup=args.action in ("doctor", "prepare", "install-local", "upload", "bootstrap", "cleanup", "restore-phone"),
+                  require_aws=args.action in ('upload', 'cleanup') or (args.action == 'doctor' and args.s3))
     if args.action == "doctor":
-        subprocess.run([config["adb_path"], "-P", str(config["adb_server_port"]), "start-server"], check=True, capture_output=True)
-        adb.serial(config)
-        cloud.client(config).head_bucket(Bucket=config["s3_bucket"])
-        result = {"phone": True, "s3_bucket_access": True}
+        result = doctor(config, args.s3)
     elif args.action == "prepare":
-        result = crypto.prepare(config)
-        if os.name == "nt":
-            identity = subprocess.run(["whoami"], capture_output=True, check=True, text=True).stdout.strip()
-            for name in ("client_rsa", "bootstrap_rsa"):
-                subprocess.run(["icacls", str(LOCAL / name), "/inheritance:r", "/grant:r", identity + ":R"],
-                               check=True, capture_output=True)
+        result = prepare_keys(config)
+    elif args.action == 'install-local':
+        result = install_local(config)
     elif args.action == "restore-phone":
         saved = json.loads((LOCAL / "phone-restore.json").read_text(encoding="utf-8"))
         restore_phone(config, saved["mobile_data"])

@@ -55,9 +55,13 @@ def shell(config, arguments):
     return result.stdout.decode("utf-8", "replace").replace("\r\r\n", "\r\n")
 
 
-def tcp(config, host, port):
+def tcp(config, host, port, local_delivery=False):
     address = ipaddress.IPv4Address(host)
-    if not address.is_private or address.is_loopback or address.is_multicast or port not in (22, 80, 2222):
+    allowed = port in (22, 80, 2222)
+    if local_delivery:
+        from .local_https import lan_address
+        allowed = host == lan_address(config) and port == int(config.get('local_server_port', 8443))
+    if not address.is_private or address.is_loopback or address.is_multicast or not allowed:
         raise ValueError("Use a robot LAN address and a supported service port")
     stream = server(config)
     try:

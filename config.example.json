@@ -2,9 +2,6 @@
   "robot_host": "192.168.1.50",
   "home_ssid": "YOUR_HOME_WIFI",
   "home_password": "YOUR_WIFI_PASSWORD",
-  "aws_profile": "okami",
-  "s3_bucket": "your-private-s3-bucket",
-  "s3_region": "us-west-2",
   "adb_path": "adb",
   "adb_server_port": 5037,
   "adb_serial": ""
