@@ -1,0 +1,43 @@
+#!/bin/sh
+set -e
+B=/bin/busybox
+D=/root/okami-dev-ssh
+I=/root/etc/init.d/S98okami-dev-ssh
+AK=/root/.ssh/authorized_keys
+KEY='@PUBLIC_KEY@ okami-development'
+umask 077
+[ "$("$B" id -u)" = 0 ]
+[ ! -e "$D" ] && [ ! -L "$D" ] && [ ! -e "$I" ] && [ ! -L "$I" ]
+[ ! -L /root/.ssh ] && [ ! -L "$AK" ]
+"$B" mkdir -p /root/.ssh
+"$B" chmod 700 /root/.ssh
+"$B" mkdir "$D"
+ok=0
+added=0
+rollback() {
+ [ "$ok" = 1 ] && return
+ "$B" rm -f "$I"
+ if [ "$added" = 1 ] && [ -f "$AK" ] && [ ! -L "$AK" ]; then
+  "$B" awk -v key="$KEY" '$0!=key' "$AK" > "$D/auth.rollback"
+  "$B" chmod 600 "$D/auth.rollback"
+  "$B" mv "$D/auth.rollback" "$AK"
+ fi
+ "$B" rm -f "$D/service.sh" "$D/host_key" "$D/authorized_keys.before"
+ "$B" rmdir "$D" 2>/dev/null || :
+}
+trap rollback EXIT
+if [ -f "$AK" ]; then "$B" cp -p "$AK" "$D/authorized_keys.before"; fi
+printf '%b' '@HOST_KEY_OCTAL@' > "$D/host_key"
+printf '%b' '@SERVICE_OCTAL@' > "$D/service.sh"
+"$B" chmod 600 "$D/host_key"
+"$B" chmod 700 "$D/service.sh"
+if [ -f "$AK" ]; then "$B" cat "$AK" > "$D/auth.new"; else : > "$D/auth.new"; fi
+printf '\n%s\n' "$KEY" >> "$D/auth.new"
+"$B" chmod 600 "$D/auth.new"
+"$B" mv "$D/auth.new" "$AK"
+added=1
+printf '#!/bin/sh\nexec /bin/sh /root/okami-dev-ssh/service.sh "$@"\n' > "$I"
+"$B" chmod 755 "$I"
+"$I" start
+ok=1
+printf 'OKAMI_PERSISTENT_SSH_INSTALLED\n'
