@@ -59,7 +59,7 @@ class FakeTransport:
 
     def request(self, operation, request_id=None, action=None):
         if operation == 'inspect':
-            return {'ok': True, 'session': 'fixture', 'commands_enabled': self.enabled,
+            return {'ok': True, 'session': 'fixture', 'commands_enabled': self.enabled, 'compatible': True,
                     'telemetry': {'available': True, 'initialized': True,
                                   'work_status': self.state, 'source': 'fixture'}}
         self.sent.append((request_id, action))
@@ -124,6 +124,49 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.controller.command('shell', 'request-1')
         self.assertEqual(transport.sent, [])
+
+    def test_stale_or_uninitialized_state_cannot_send(self):
+        transport = FakeTransport()
+        self.start(transport)
+        with self.controller.lock:
+            self.controller.received_at = time.time()-5
+            self.assertFalse(self.controller.snapshot()['command_availability']['clean']['enabled'])
+            with self.assertRaises(ValueError):
+                self.controller.command('clean', 'stale')
+            self.controller.received_at = time.time()
+            self.controller.latest['telemetry']['initialized'] = False
+            with self.assertRaises(ValueError):
+                self.controller.command('clean', 'uninitialized')
+        self.assertEqual(transport.sent, [])
+
+    def test_incompatible_firmware_and_inapplicable_commands_are_blocked(self):
+        transport = FakeTransport()
+        self.start(transport)
+        with self.controller.lock:
+            with self.assertRaises(ValueError):
+                self.controller.command('pause', 'idle-pause')
+            self.controller.latest['compatible'] = False
+            with self.assertRaises(ValueError):
+                self.controller.command('clean', 'incompatible')
+        self.assertEqual(transport.sent, [])
+
+    def test_pause_can_interrupt_pending_clean_confirmation(self):
+        transport = FakeTransport()
+        self.start(transport)
+        # A sent clean command has not yet reached its target state. Other
+        # movement is already being reported; pause must remain available.
+        with self.controller.lock:
+            self.controller.ledger.create('clean-pending', 'clean')
+            self.controller.ledger.update('clean-pending', 'queued')
+            self.controller.pending['clean-pending'] = {'action': 'clean', 'deadline': time.monotonic()+12}
+            self.controller.latest['telemetry']['work_status'] = 'PlanningLocation'
+            transport.state = 'PlanningLocation'
+            self.controller.command('pause', 'pause-now')
+            with self.assertRaises(ValueError):
+                self.controller.command('pause', 'second-pause')
+        wait_for(lambda: self.controller.ledger.get('pause-now')['status'] == 'confirmed')
+        self.assertEqual(self.controller.ledger.get('clean-pending')['detail']['reason'], 'superseded_by_pause')
+        self.assertEqual(transport.sent, [('pause-now', 'pause')])
 
 
 class MapStateTests(unittest.TestCase):

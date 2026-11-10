@@ -15,6 +15,7 @@
 #include <sys/ipc.h>
 #include <sys/msg.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -33,6 +34,21 @@ struct cached { char id[65], action[33], reply[512]; };
 static struct cached cache[CACHE];
 static unsigned next_cache;
 static double last_command;
+
+static int lock_commands(void) {
+    const char *path = lab_mode ? "/tmp/okami-control-command.lock" : "/root/okami-control/command.lock";
+    int fd = open(path, O_WRONLY | O_CREAT, 0600);
+    struct flock lock;
+    memset(&lock, 0, sizeof(lock));
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    if (fd < 0 || fcntl(fd, F_SETLK, &lock)) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    /* Retain the descriptor until process exit, including across requests. */
+    return fd;
+}
 
 static double monotonic(void) {
     struct timespec t;
@@ -224,9 +240,17 @@ static void command(const struct request *request) {
         }
     }
     if (!allow_commands) { error_reply(request->id,"commands_disabled"); return; }
-    if (!compatible || geteuid()!=0) { error_reply(request->id,"unsupported_firmware_or_uid"); return; }
-    if (!find_process("wifi_app_server_grit") || find_process("rescue") ||
+    if (!compatible || geteuid()!=0 || !verify_firmware()) { error_reply(request->id,"unsupported_firmware_or_uid"); return; }
+    pid_t app = find_process("wifi_app_server_grit");
+    if (!app || find_process("rescue") ||
         (!lab_mode && !find_process("demo_rplidar"))) { error_reply(request->id,"native_stack_unavailable"); return; }
+    if (!lab_mode) {
+        char path[64];
+        struct stat installed, running;
+        snprintf(path, sizeof(path), "/proc/%ld/exe", (long)app);
+        if (stat(APP, &installed) || stat(path, &running) || installed.st_dev != running.st_dev ||
+            installed.st_ino != running.st_ino) { error_reply(request->id,"firmware_process_changed"); return; }
+    }
     double now=monotonic();
     if (now-last_command<0.5) { error_reply(request->id,"rate_limited"); return; }
     key_t key=ftok("/",1);
@@ -257,6 +281,10 @@ int main(int argc, char **argv) {
         else { fputs("Unsupported option\n",stderr); return 64; }
     }
     setvbuf(stdout,NULL,_IOLBF,0);
+    if (allow_commands && lock_commands() < 0) {
+        fputs("Command helper is already running or its lock is unavailable\n", stderr);
+        return 73;
+    }
     unsigned char random[16];
     int fd=open("/dev/urandom",O_RDONLY);
     if (fd<0 || read(fd,random,sizeof(random))!=(ssize_t)sizeof(random)) return 1;

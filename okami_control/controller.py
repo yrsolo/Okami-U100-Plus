@@ -11,6 +11,11 @@ from .transport import RobotSSH
 
 TARGETS = {'clean': {'AutoClean'}, 'pause': {'Pause'},
            'dock': {'BackCharging', 'PileCharging', 'DirCharging'}}
+ACTIVE = {'AutoClean', 'PlanningRect', 'SpotClean', 'SelectClean',
+          'PlanningLocation', 'DirectionControl', 'BackCharging'}
+ALLOWED = {'clean': {'Standby', 'Pause', 'PileCharging', 'DirCharging'},
+           'pause': ACTIVE, 'dock': (ACTIVE - {'BackCharging'}) | {'Standby', 'Pause'}}
+ACTION_NAMES = {'clean': 'Уборка', 'pause': 'Пауза', 'dock': 'На базу'}
 
 
 class Controller:
@@ -60,14 +65,36 @@ class Controller:
                 if existing['action'] != action:
                     raise ValueError('Идентификатор уже используется другой командой')
                 return existing
-            if self.connection != 'connected' or not self.latest or not self.latest.get('commands_enabled'):
-                raise ValueError('Управление недоступно: проверьте соединение и режим запуска')
-            if self.pending or not self.tasks.empty() or any(item['status'] in ('pending', 'sending', 'queued') for item in self.ledger.recent()):
-                raise ValueError('Дождитесь результата предыдущей команды')
+            reason = self.command_block(action)
+            if reason:
+                raise ValueError(reason)
             value, created = self.ledger.create(identifier, action)
             if created:
                 self.tasks.put_nowait(('command', value))
             return value
+
+    def command_block(self, action, check_busy=True):
+        """Called with self.lock held; UI and command API use the same guards."""
+        if (not self.wanted or self.connection != 'connected' or not self.received_at
+                or time.time()-self.received_at > 4):
+            return 'Нет свежего состояния робота'
+        diagnostic = self.latest or {}
+        if not diagnostic.get('commands_enabled'):
+            return 'Управление отключено при запуске приложения'
+        if not diagnostic.get('compatible'):
+            return 'Сборка прошивки не подтверждена'
+        telemetry = diagnostic.get('telemetry') or {}
+        if not telemetry.get('available') or not telemetry.get('initialized'):
+            return 'Состояние робота ещё не готово'
+        if telemetry.get('work_status') not in ALLOWED[action]:
+            return 'Команда недоступна в текущем состоянии'
+        if check_busy:
+            active = [item for item in self.ledger.recent()
+                      if item['status'] in ('pending', 'sending', 'queued')]
+            # Pause may interrupt waiting for clean/dock confirmation.
+            if active and (action != 'pause' or any(item['action'] == 'pause' for item in active)):
+                return 'Ожидаем результат предыдущей команды'
+        return None
 
     def snapshot(self):
         with self.lock:
@@ -78,6 +105,8 @@ class Controller:
                     'stale': not healthy, 'diagnostics': self.latest,
                     'telemetry': (self.latest or {}).get('telemetry'),
                     'commands_enabled': healthy and bool((self.latest or {}).get('commands_enabled')),
+                    'command_availability': {action: {'enabled': not (reason := self.command_block(action)),
+                                                     'reason': reason} for action in TARGETS},
                     'commands': self.ledger.recent(), 'events': list(self.events), 'map': self.maps.snapshot()}
 
     def poll(self):
@@ -91,7 +120,7 @@ class Controller:
                 if state.get('available') and state.get('initialized') and state.get('work_status') in TARGETS[pending['action']]:
                     self.ledger.update(identifier, 'confirmed', {'work_status': state['work_status'],
                                       'source': state['source'], 'confirmation': 'observed_state'})
-                    self.event('Состояние робота подтвердило команду')
+                    self.event(ACTION_NAMES[pending['action']] + ': состояние подтверждено')
                     del self.pending[identifier]
                 elif time.monotonic() >= pending['deadline']:
                     self.ledger.update(identifier, 'unknown', {'reason': 'state_not_confirmed'})
@@ -131,16 +160,22 @@ class Controller:
                     self.event('Соединение закрыто')
                 elif task == 'command':
                     sending = value['id']
-                    if not self.wanted or self.connection != 'connected':
-                        self.ledger.update(sending, 'rejected', {'reason': 'not_connected'})
-                        continue
+                    with self.lock:
+                        reason = self.command_block(value['action'], check_busy=False)
+                        if reason:
+                            self.ledger.update(sending, 'rejected', {'reason': reason})
+                            continue
+                        if value['action'] == 'pause':
+                            for identifier in list(self.pending):
+                                self.ledger.update(identifier, 'unknown', {'reason': 'superseded_by_pause'})
+                            self.pending.clear()
                     self.ledger.update(sending, 'sending')
                     response = self.transport.request('command', request_id=sending, action=value['action'])
                     if response.get('ok') and response.get('result') == 'queued':
                         self.ledger.update(sending, 'queued')
                         with self.lock:
                             self.pending[sending] = {'action': value['action'], 'deadline': time.monotonic()+12}
-                        self.event('Команда передана штатному управлению')
+                        self.event(ACTION_NAMES[value['action']] + ': передана роботу')
                     else:
                         self.ledger.update(sending, 'rejected', {'reason': response.get('error', 'unexpected_reply')})
                     sending = None

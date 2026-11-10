@@ -5,13 +5,16 @@ const fanNames = {0:'Обычное',1:'Высокое',2:'Тихое',10:'Па�
 const waterNames = {0:'Средняя',1:'Высокая',2:'Низкая',3:'Максимальная',10:'Пауза',11:'—'};
 let token = '', state = null, renderedVersion = null, image = null, zoom = 1, rotation = 0, pan = {x:0,y:0}, dragging = null;
 let selectedTab = 'classic', deepLoadedUrl = null;
+let commandSending = false, localCommand = null;
+const actionNames = {clean:'Уборка',pause:'Пауза',dock:'На базу'};
+const commandStatuses = {pending:'Отправляем',sending:'Отправляем',queued:'Ожидаем состояние',confirmed:'Состояние подтверждено',rejected:'Команда отклонена',unknown:'Результат неизвестен'};
 const canvas = $('mapCanvas'), viewport = $('mapViewport'), context = canvas.getContext('2d');
 const text = (id,value) => { $(id).textContent = value; };
 const timeOf = at => new Date(at*1000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
 const ageOf = at => { if(!at) return '—'; const seconds=Math.max(0,Math.floor(Date.now()/1000-at)); return seconds<3?'Только что':seconds<60?`${seconds} сек. назад`:seconds<3600?`${Math.floor(seconds/60)} мин. назад`:`${Math.floor(seconds/3600)} ч. назад`; };
 const duration = value => { if(!Number.isFinite(value)) return '—'; const m=Math.floor(value/60); return m>=60?`${Math.floor(m/60)} ч ${m%60} мин`:`${m} мин`; };
 function toast(message){text('toast',message);$('toast').hidden=false;clearTimeout(toast.timer);toast.timer=setTimeout(()=>$('toast').hidden=true,5500);}
-async function api(path, value){const options=value===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Okami-Token':token},body:JSON.stringify(value)};const response=await fetch(path,options);const result=await response.json();if(!response.ok)throw new Error(result.error||'Запрос не выполнен');return result;}
+async function api(path, value){const options=value===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Okami-Token':token},body:JSON.stringify(value)};const response=await fetch(path,options);const result=await response.json();if(!response.ok){const error=new Error(result.error||'Запрос не выполнен');error.status=response.status;throw error;}return result;}
 function render(value){
  state=value; const wireConnected=value.connection==='connected',connected=wireConnected&&!value.stale, connecting=value.connection==='connecting';
  $('connectionBadge').className='badge'+(connected?' online':value.connection==='error'?' error':'');
@@ -38,7 +41,31 @@ function render(value){
  const event=value.events[0];text('lastEvent',event?.text||'Ожидаем первое подключение');text('lastEventTime',event?timeOf(event.at):'');
  const error=value.error; $('errorBanner').hidden=!error;if(error)text('errorBanner',error);
  renderDiagnostics(value);
+ renderControls(value);
 }
+function renderControls(value){
+ const availability=value.command_availability||{};
+ const fresh=value.connection==='connected'&&!value.stale;
+ for(const action of ['clean','pause','dock']){const button=$(action+'Button'),allowed=availability[action];button.disabled=commandSending||!fresh||!allowed?.enabled;button.title=fresh?(allowed?.reason||''):'Нет свежего состояния робота';}
+ $('cleanButton').lastElementChild.textContent=value.telemetry?.work_status==='Pause'?'Продолжить уборку':'Начать уборку';
+ const anyEnabled=Object.values(availability).some(item=>item.enabled);
+ text('controlHint',!fresh?'Нет свежего состояния робота':commandSending?'Передаём команду…':anyEnabled?'Команды выполняются штатной прошивкой.':availability.clean?.reason||'Ожидаем состояние робота');
+ const latest=value.commands?.[0];
+ if(localCommand&&latest?.id===localCommand.id)localCommand=null;
+ const command=localCommand||latest;
+ $('commandResult').hidden=!command;
+ if(command){$('commandResult').dataset.status=command.status;text('commandTitle',`${actionNames[command.action]||'Команда'} · ${commandStatuses[command.status]||command.status}`);
+ const detail=command.status==='confirmed'?(statusNames[command.detail?.work_status]||'Нужное состояние получено от робота'):command.status==='unknown'?'Проверьте состояние робота. Автоматического повтора не будет.':command.status==='rejected'?'Робот не принял команду. Подробности доступны в диагностике.':command.status==='queued'?'Доставка подтверждена, ждём новое состояние робота.':'Ждём ответ приложения.';
+ text('commandDetail',detail);}
+}
+async function sendCommand(action){
+ if(commandSending||state?.stale||state?.connection!=='connected'||!state?.command_availability?.[action]?.enabled)return;
+ commandSending=true;localCommand={id:crypto.randomUUID(),action,status:'sending'};renderControls(state);
+ try{const result=await api('/api/command',{action,request_id:localCommand.id});localCommand=result;await refresh();}
+ catch(error){localCommand={...localCommand,status:error.status===400||error.status===403?'rejected':'unknown'};toast(error.message);}
+ finally{commandSending=false;if(state)renderControls(state);}
+}
+for(const action of ['clean','pause','dock'])$(action+'Button').onclick=()=>sendCommand(action);
 function diagnosticRow(list,name,value){const row=document.createElement('div'),dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=name;dd.textContent=value;row.append(dt,dd);list.append(row);}
 function renderDiagnostics(value){const d=value.diagnostics,t=value.telemetry;const list=document.createElement('dl');
  diagnosticRow(list,'Модель','Okami U100 Plus');diagnosticRow(list,'Прошивка',d?.compatible?'yubot-ywls 1.6.0 · сборка подтверждена':'Не подтверждена');
@@ -49,7 +76,7 @@ function renderDiagnostics(value){const d=value.diagnostics,t=value.telemetry;co
  diagnosticRow(list,'Точек траектории',String(value.map.trajectory_points));
  diagnosticRow(list,'Счётчик площади (без единиц)',t?.available?String(t.clean_area_raw):'—');diagnosticRow(list,'Счётчик времени (без единиц)',t?.available?String(t.clean_time_raw):'—');
  diagnosticRow(list,'Ориентация и координаты карты','Ещё не привязаны к положению робота');
- $('diagnosticsSummary').replaceChildren(list);text('rawDiagnostics',JSON.stringify({diagnostics:d,map:value.map},null,2));
+ $('diagnosticsSummary').replaceChildren(list);text('rawDiagnostics',JSON.stringify({diagnostics:d,map:value.map,commands:value.commands},null,2));
  const events=value.events.map(event=>{const li=document.createElement('li'),when=document.createElement('time'),message=document.createElement('span');when.textContent=timeOf(event.at);message.textContent=event.text;li.append(when,message);return li;});$('eventsList').replaceChildren(...events);
 }
 let loadingMap=false;

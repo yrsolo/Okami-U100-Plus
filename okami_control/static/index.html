@@ -15,6 +15,9 @@
  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M12 4v16M4 12h16"/></symbol>
+ <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7Z"/></symbol>
+ <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+ <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 11 9-8 9 8M5 10v10h14V10M9 20v-7h6v7"/></symbol>
 </defs></svg>
 <header class="topbar">
  <a class="brand" href="/" aria-label="Okami, главная"><span class="brand-mark"><i></i><i></i><i></i><i></i></span><span>okami<span class="brand-dot">.</span></span></a>
@@ -44,6 +47,7 @@
     <div class="robot-title"><h2 id="robotState">Ожидаем подключение</h2><p id="robotStateSub">Получаем состояние робота</p></div>
     <div class="battery-section"><div><span>Заряд аккумулятора</span><strong id="batteryValue">—<small>%</small></strong></div><div class="battery-track"><div id="batteryFill"></div></div><p id="batteryCaption">Нет актуальных данных</p></div>
    </section>
+   <section class="details-card controls-card" aria-labelledby="controlsTitle"><h2 id="controlsTitle">Управление уборкой</h2><div class="cleaning-controls"><button id="cleanButton" class="clean-primary" disabled><svg><use href="#i-play"/></svg><span>Начать уборку</span></button><button id="pauseButton" disabled><svg><use href="#i-pause"/></svg>Пауза</button><button id="dockButton" disabled><svg><use href="#i-home"/></svg>На базу</button></div><p id="controlHint" class="control-hint">Ожидаем состояние робота</p><div id="commandResult" class="command-result" role="status" aria-live="polite" hidden><strong id="commandTitle"></strong><span id="commandDetail"></span></div></section>
    <section class="details-card"><h2>Параметры робота</h2><dl><div><dt>Всасывание</dt><dd id="fanValue">—</dd></div><div><dt>Подача воды</dt><dd id="waterValue">—</dd></div><div><dt>С включения</dt><dd id="uptimeValue">—</dd></div><div><dt>Обновление состояния</dt><dd id="updatedValue">—</dd></div></dl></section>
    <section class="details-card connection-card"><div class="section-title"><h2>Соединение</h2><svg><use href="#i-link"/></svg></div><dl><div><dt>Адрес робота</dt><dd id="robotAddress">—</dd></div><div><dt>Штатные службы</dt><dd id="servicesValue">—</dd></div><div><dt>Канал карты</dt><dd id="mapConnection">—</dd></div></dl><button id="detailsButton" class="text-button">Подробнее о роботе <span>↗</span></button></section>
   </aside>
