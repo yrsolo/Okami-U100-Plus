@@ -1,0 +1,239 @@
+import base64
+import http.client
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from okami_control.controller import Controller
+from okami_control.ledger import CommandLedger
+from okami_control.map_stream import MapStream
+from okami_control.server import create_server
+from okami_control.modules import ModuleDirectory
+
+FIXTURES = json.loads((Path(__file__).parent / 'fixtures/map-serializer-fixtures.json').read_text())
+
+
+def wait_for(function, timeout=3):
+    end = time.monotonic()+timeout
+    while time.monotonic() < end:
+        if function():
+            return
+        time.sleep(.02)
+    raise AssertionError('Worker did not reach expected state')
+
+
+class LedgerTests(unittest.TestCase):
+    def test_restart_marks_inflight_unknown_and_keeps_request_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'ledger.sqlite3'
+            ledger = CommandLedger(path)
+            ledger.create('request-1', 'clean')
+            ledger.update('request-1', 'sending')
+            ledger.close()
+            ledger = CommandLedger(path)
+            existing, created = ledger.create('request-1', 'clean')
+            self.assertFalse(created)
+            self.assertEqual(existing['status'], 'unknown')
+            ledger.close()
+
+    def test_same_request_id_cannot_change_action(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = CommandLedger(Path(directory) / 'ledger.sqlite3')
+            ledger.create('request-1', 'clean')
+            with self.assertRaises(ValueError):
+                ledger.create('request-1', 'dock')
+            ledger.close()
+
+
+class FakeTransport:
+    def __init__(self, enabled=True, fail_send=False):
+        self.enabled, self.fail_send = enabled, fail_send
+        self.state, self.sent = 'Standby', []
+
+    def connect(self):
+        return {'session': 'fixture'}
+
+    def request(self, operation, request_id=None, action=None):
+        if operation == 'inspect':
+            return {'ok': True, 'session': 'fixture', 'commands_enabled': self.enabled,
+                    'telemetry': {'available': True, 'initialized': True,
+                                  'work_status': self.state, 'source': 'fixture'}}
+        self.sent.append((request_id, action))
+        if self.fail_send:
+            raise ConnectionError('fixture connection lost after send')
+        self.state = {'clean': 'AutoClean', 'pause': 'Pause', 'dock': 'BackCharging'}[action]
+        return {'ok': True, 'result': 'queued'}
+
+    def close(self):
+        pass
+
+
+class ControllerTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.maps = Mock()
+        self.maps.snapshot.return_value = {'connection': 'stopped'}
+        self.patch = patch('okami_control.controller.MapStream', return_value=self.maps)
+        self.patch.start()
+        self.controller = None
+
+    def tearDown(self):
+        if self.controller:
+            self.controller.close()
+        self.patch.stop()
+        self.directory.cleanup()
+
+    def start(self, transport):
+        self.controller = Controller({'robot_host': '192.168.1.50'}, 'unused',
+            Path(self.directory.name) / 'ledger.sqlite3', transport=transport)
+        self.controller.connect()
+        wait_for(lambda: self.controller.connection == 'connected')
+
+    def test_lost_reply_is_unknown_and_retry_does_not_repeat_send(self):
+        transport = FakeTransport(fail_send=True)
+        self.start(transport)
+        self.controller.command('clean', 'request-1')
+        wait_for(lambda: self.controller.ledger.get('request-1')['status'] == 'unknown')
+        value = self.controller.command('clean', 'request-1')
+        self.assertEqual(value['status'], 'unknown')
+        self.assertEqual(transport.sent, [('request-1', 'clean')])
+
+    def test_state_confirmation_is_separate_from_transport_ack(self):
+        transport = FakeTransport()
+        self.start(transport)
+        self.controller.command('clean', 'request-1')
+        wait_for(lambda: self.controller.ledger.get('request-1')['status'] == 'confirmed')
+        result = self.controller.ledger.get('request-1')
+        self.assertEqual(result['detail']['confirmation'], 'observed_state')
+        self.assertEqual(transport.sent, [('request-1', 'clean')])
+
+    def test_default_diagnostics_cannot_send_a_command(self):
+        transport = FakeTransport(enabled=False)
+        self.start(transport)
+        with self.assertRaises(ValueError):
+            self.controller.command('clean', 'request-1')
+        self.assertEqual(transport.sent, [])
+
+    def test_disallowed_action_never_reaches_transport(self):
+        transport = FakeTransport()
+        self.start(transport)
+        with self.assertRaises(ValueError):
+            self.controller.command('shell', 'request-1')
+        self.assertEqual(transport.sent, [])
+
+
+class MapStateTests(unittest.TestCase):
+    def test_raster_padding_is_not_exposed_as_cells(self):
+        stream = MapStream('192.168.1.50')
+        stream.consume(bytes.fromhex(FIXTURES['packets']['map'][0]))
+        value = stream.snapshot(include_cells=True)
+        self.assertEqual(value['source'], 'live')
+        self.assertEqual(base64.b64decode(value['map']['cells_base64']), bytes([0,1,127,128,254,255]))
+        self.assertNotIn('cells_base64', stream.snapshot()['map'])
+
+    def test_saved_capture_keeps_its_original_time_and_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            (directory / 'stream.bin').write_bytes(bytes.fromhex(FIXTURES['packets']['map'][0]))
+            (directory / 'report.json').write_text(json.dumps({'started_utc': '2020-01-01T00:00:00+00:00'}))
+            stream = MapStream('192.168.1.50')
+            stream.load_capture(directory / 'stream.bin')
+            value = stream.snapshot()
+            self.assertEqual(value['source'], 'saved_capture')
+            self.assertEqual(value['last_map_at'], 1577836800)
+
+    def test_bad_geometry_is_rejected_instead_of_invented(self):
+        stream = MapStream('192.168.1.50')
+        with self.assertRaises(ValueError):
+            stream.store_frame({'kind': 'map', 'metadata_i32': (0,0,0,0,100,100),
+                                'cells_with_padding': b'1234'}, time.time(), 'live')
+
+
+class DesktopHTTPTests(unittest.TestCase):
+    def setUp(self):
+        self.controller = Mock()
+        self.controller.snapshot.return_value = {'connection': 'fixture'}
+        self.server = create_server(self.controller, 0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.origin = 'http://127.0.0.1:' + str(self.server.server_port)
+        self.connection = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=3)
+        self.connection.request('GET', '/api/session')
+        self.token = json.loads(self.connection.getresponse().read())['token']
+
+    def tearDown(self):
+        self.connection.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def test_cross_site_mutation_is_rejected_without_side_effect(self):
+        self.connection.request('POST', '/api/connect', '{}',
+            {'Content-Type': 'application/json', 'Origin': 'https://example.invalid', 'X-Okami-Token': self.token})
+        response = self.connection.getresponse()
+        self.assertEqual(response.status, 403)
+        response.read()
+        self.controller.connect.assert_not_called()
+
+    def test_valid_same_origin_request_connects_once(self):
+        self.connection.request('POST', '/api/connect', '{}',
+            {'Content-Type': 'application/json', 'Origin': self.origin, 'X-Okami-Token': self.token})
+        response = self.connection.getresponse()
+        self.assertEqual(response.status, 202)
+        response.read()
+        self.controller.connect.assert_called_once()
+
+    def test_private_files_are_not_served(self):
+        for target in ('/.local/config.json', '/../native/okami-agent.c', '/app.js?extra=1'):
+            self.connection.request('GET', target)
+            response = self.connection.getresponse()
+            self.assertEqual(response.status, 404)
+            response.read()
+
+    def test_dns_rebinding_host_is_rejected(self):
+        self.connection.request('GET', '/api/state', headers={'Host': 'example.invalid'})
+        response = self.connection.getresponse()
+        self.assertEqual(response.status, 403)
+        response.read()
+        self.controller.snapshot.assert_not_called()
+
+    def test_versioned_state_uses_same_cached_controller(self):
+        self.connection.request('GET', '/api/v1/device/state')
+        response = self.connection.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(json.loads(response.read()), {'connection': 'fixture'})
+        self.controller.snapshot.assert_called_once()
+
+
+class ModuleTests(unittest.TestCase):
+    def test_missing_deep_worker_does_not_disable_classic(self):
+        directory = ModuleDirectory()
+        directory.opener = Mock()
+        directory.opener.open.side_effect = OSError('fixture offline')
+        value = directory.snapshot()
+        self.assertTrue(value['modules'][0]['available'])
+        self.assertFalse(value['modules'][1]['available'])
+        self.assertIsNone(value['modules'][1]['ui_url'])
+
+    def test_worker_cannot_redirect_iframe_to_external_url(self):
+        directory = ModuleDirectory()
+        response = Mock()
+        response.status = 200
+        response.read.return_value = json.dumps({'id': 'deep', 'api_version': 1, 'ready': True,
+            'version': 'fixture', 'ui_url': 'https://example.invalid/'}).encode()
+        manager = Mock()
+        manager.__enter__ = Mock(return_value=response)
+        manager.__exit__ = Mock(return_value=False)
+        directory.opener = Mock()
+        directory.opener.open.return_value = manager
+        deep = directory.snapshot()['modules'][1]
+        self.assertTrue(deep['available'])
+        self.assertEqual(deep['ui_url'], 'http://127.0.0.1:8877/')
+
+
+if __name__ == '__main__':
+    unittest.main()

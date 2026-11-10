@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Okami · Карта и состояние</title><link rel="stylesheet" href="/app.css"><link rel="stylesheet" href="/tabs.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<svg class="symbols" aria-hidden="true"><defs>
+ <symbol id="i-map" viewBox="0 0 24 24"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3Zm6-3v15m6-12v15"/></symbol>
+ <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v1"/></symbol>
+ <symbol id="i-fit" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></symbol>
+ <symbol id="i-turn" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1 7M4 4v6h6"/></symbol>
+ <symbol id="i-link" viewBox="0 0 24 24"><path d="m10 13 4-4m-6 6-2 2a4 4 0 0 1-6-6l5-5a4 4 0 0 1 6 0m2 2 2-2a4 4 0 0 1 6 6l-5 5a4 4 0 0 1-6 0" transform="translate(1 1)"/></symbol>
+ <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+ <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+ <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M12 4v16M4 12h16"/></symbol>
+</defs></svg>
+<header class="topbar">
+ <a class="brand" href="/" aria-label="Okami, главная"><span class="brand-mark"><i></i><i></i><i></i><i></i></span><span>okami<span class="brand-dot">.</span></span></a>
+ <span class="top-divider"></span><span class="top-model">U100 <b>PLUS</b></span>
+ <nav aria-label="Разделы" role="tablist"><button id="classicTab" class="nav-active" role="tab" aria-selected="true" aria-controls="classicView"><svg><use href="#i-map"/></svg>Управление</button><button id="deepTab" role="tab" aria-selected="false" aria-controls="deepView"><svg><use href="#i-grid"/></svg>Исследование</button></nav>
+ <div class="top-right"><span class="private-label">В домашней сети</span><button id="infoButton" class="icon-button" aria-label="Открыть диагностику"><svg><use href="#i-info"/></svg></button></div>
+</header>
+<main id="classicView" role="tabpanel" aria-labelledby="classicTab">
+ <section class="page-heading"><div><div class="eyebrow">ВАШ РОБОТ</div><h1>Карта и состояние</h1><p>Карта и данные робота в домашней сети.</p></div>
+  <div class="connection-actions"><span id="connectionBadge" class="badge"><i></i><span>Подключение…</span></span><button id="connectButton" class="button secondary" disabled>Подключение…</button></div>
+ </section>
+ <div id="errorBanner" class="error-banner" role="status" hidden></div>
+ <div class="workspace">
+  <section class="map-card" aria-label="Карта помещения">
+   <div class="map-heading"><div><h2>Карта помещения <span id="mapKind" class="subtle-tag">Ожидание</span></h2><p id="mapTimestamp">Ожидаем данные от робота</p></div><span class="map-indicator" id="mapIndicator"><i></i><span>Нет данных</span></span></div>
+   <div id="mapViewport" class="map-viewport">
+    <canvas id="mapCanvas" aria-label="Последняя полученная карта помещения"></canvas>
+    <div id="mapEmpty" class="map-empty"><div class="empty-map-icon"><svg><use href="#i-map"/></svg></div><h3>Карта ещё не получена</h3><p>Она появится здесь, когда робот передаст данные.</p></div>
+    <div class="map-corner"><span class="corner-cross">+</span><span id="mapDimensions">Карта помещения</span></div>
+    <div class="map-tools" aria-label="Инструменты карты"><button id="zoomIn" aria-label="Увеличить карту">+</button><button id="zoomOut" aria-label="Уменьшить карту">−</button><span></span><button id="fitMap" aria-label="Вписать карту в окно"><svg><use href="#i-fit"/></svg></button><button id="rotateMap" aria-label="Повернуть карту"><svg><use href="#i-turn"/></svg></button><button id="gridMap" aria-label="Показать или скрыть сетку" aria-pressed="true"><svg><use href="#i-grid"/></svg></button></div>
+   </div>
+   <footer class="map-footer"><span><i class="legend-square"></i>Последний полученный растр</span><span id="mapFrameInfo">Поток карты не подключён</span><span class="map-hint">Колесо — масштаб · перетаскивание — перемещение</span></footer>
+  </section>
+  <aside class="sidebar">
+   <section class="robot-card"><div class="robot-card-top"><span class="eyebrow">OKAMI U100+</span><span id="robotOnline" class="tiny-status">Нет связи</span></div>
+    <div class="robot-visual" aria-hidden="true"><div class="robot-shadow"></div><svg viewBox="0 0 180 150"><defs><linearGradient id="bodyGrad" x1="0" y1="0" x2=".8" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#e9edef"/></linearGradient></defs><ellipse cx="90" cy="83" rx="61" ry="52" fill="#dce2e5"/><ellipse cx="90" cy="77" rx="61" ry="52" fill="url(#bodyGrad)" stroke="#d1d9dd" stroke-width="1.5"/><ellipse cx="90" cy="76" rx="53" ry="45" fill="none" stroke="#dfe5e8"/><path d="M38 55c20-29 70-35 99-9" fill="none" stroke="#fff" stroke-width="3"/><ellipse cx="90" cy="54" rx="18" ry="13" fill="#28383f"/><ellipse cx="90" cy="52" rx="16" ry="10" fill="#3d5058"/><ellipse cx="90" cy="51" rx="11" ry="7" fill="#536971"/><rect x="82" y="82" width="16" height="7" rx="3.5" fill="#dce4e7"/><circle cx="86" cy="85.5" r="1.5" fill="#55ac99"/><path d="M73 107h34" stroke="#c9d2d7" stroke-width="2" stroke-linecap="round"/><path d="m39 106-7 7m6-2-9-2" stroke="#aab9bf" stroke-width="2" stroke-linecap="round"/></svg></div>
+    <div class="robot-title"><h2 id="robotState">Ожидаем подключение</h2><p id="robotStateSub">Получаем состояние робота</p></div>
+    <div class="battery-section"><div><span>Заряд аккумулятора</span><strong id="batteryValue">—<small>%</small></strong></div><div class="battery-track"><div id="batteryFill"></div></div><p id="batteryCaption">Нет актуальных данных</p></div>
+   </section>
+   <section class="details-card"><h2>Параметры робота</h2><dl><div><dt>Всасывание</dt><dd id="fanValue">—</dd></div><div><dt>Подача воды</dt><dd id="waterValue">—</dd></div><div><dt>С включения</dt><dd id="uptimeValue">—</dd></div><div><dt>Обновление состояния</dt><dd id="updatedValue">—</dd></div></dl></section>
+   <section class="details-card connection-card"><div class="section-title"><h2>Соединение</h2><svg><use href="#i-link"/></svg></div><dl><div><dt>Адрес робота</dt><dd id="robotAddress">—</dd></div><div><dt>Штатные службы</dt><dd id="servicesValue">—</dd></div><div><dt>Канал карты</dt><dd id="mapConnection">—</dd></div></dl><button id="detailsButton" class="text-button">Подробнее о роботе <span>↗</span></button></section>
+  </aside>
+ </div>
+ <section class="activity"><div class="activity-label"><svg><use href="#i-clock"/></svg>Последнее событие</div><p id="lastEvent">Приложение запускается</p><time id="lastEventTime"></time><span class="app-version">Первая версия · 0.2</span></section>
+</main>
+<main id="deepView" role="tabpanel" aria-labelledby="deepTab" hidden>
+ <section class="page-heading"><div><div class="eyebrow">DEEP LAB</div><h1>Исследование робота</h1><p>Низкоуровневая телеметрия, диагностика и эксперименты.</p></div><span id="deepStatus" class="subtle-tag">Отдельный модуль</span></section>
+ <section id="deepUnavailable" class="deep-empty"><div class="empty-map-icon"><svg><use href="#i-grid"/></svg></div><h2>Deep-модуль пока не подключён</h2><p>Здесь появятся датчики и инструменты исследования.<br>Карта и обычные функции продолжают работать во вкладке «Управление».</p><button id="probeDeep" class="button secondary">Проверить подключение</button></section>
+ <div id="deepFrameMount" hidden></div>
+</main>
+<dialog id="diagnosticsDialog"><div class="dialog-heading"><div><div class="eyebrow">ИНФОРМАЦИЯ</div><h2>О роботе и соединении</h2></div><button id="closeDialog" class="icon-button" aria-label="Закрыть диагностику"><svg><use href="#i-close"/></svg></button></div><div class="diagnostics-content"><div id="diagnosticsSummary"></div><h3>События</h3><ol id="eventsList"></ol><details><summary>Полный диагностический снимок</summary><pre id="rawDiagnostics"></pre></details></div></dialog>
+<div id="toast" class="toast" role="status" hidden></div>
+</body></html>

@@ -24,3 +24,5 @@ build/
 dist/
 .pytest_cache/
 *.whl
+output/
+.playwright-cli/

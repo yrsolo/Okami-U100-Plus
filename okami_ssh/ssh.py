@@ -1,4 +1,5 @@
 import socket
+from pathlib import Path
 from .config import LOCAL
 
 
@@ -22,10 +23,11 @@ def connect(config, bootstrap=False, via_phone=False, rescue=False):
     stream = adb.tcp(config, target, port) if via_phone else socket.create_connection((target, port), timeout=5)
     client = paramiko.SSHClient()
     try:
-        client.load_host_keys(str(LOCAL / "known_hosts"))
+        key_directory = Path(config.get('identity_directory', LOCAL))
+        client.load_host_keys(str(key_directory / "known_hosts"))
         client.set_missing_host_key_policy(paramiko.RejectPolicy())
         key_class, transport_class = legacy_classes()
-        key = key_class.from_private_key_file(str(LOCAL / ("bootstrap_rsa" if bootstrap else "client_rsa")))
+        key = key_class.from_private_key_file(str(key_directory / ("bootstrap_rsa" if bootstrap else "client_rsa")))
         client.connect(config.get("identity_host", config["robot_host"]), port=port, username="root", pkey=key,
                        allow_agent=False, look_for_keys=False, sock=stream,
                        timeout=5, banner_timeout=8, auth_timeout=8, transport_factory=transport_class)
