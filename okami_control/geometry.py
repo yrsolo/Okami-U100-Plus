@@ -8,6 +8,20 @@ Integer metadata loses sub-cell origin precision; this is for display only.
 import math
 
 
+def protocol_point(metadata, pixel):
+    """App command axes differ from TrajectoryPose's (Y,-X) storage.
+
+    send_map_and_traj_to_MapWriter converts trajectory (a,b) to (-b,a)
+    before raster painting; app_server then negates the command's Y.
+    """
+    column, row = pixel
+    return [round(column-metadata[2]+1), round(row-metadata[3]+1)]
+
+
+def protocol_to_raster(metadata, point):
+    return (metadata[2]-1+point[0], metadata[3]-1+point[1])
+
+
 def raster_point(metadata, point):
     if len(metadata) != 6 or len(point) != 2 or not all(math.isfinite(v) for v in point):
         raise ValueError('Invalid map coordinates')

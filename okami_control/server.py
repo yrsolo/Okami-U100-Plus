@@ -2,6 +2,7 @@
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 from pathlib import Path
 import secrets
 from .modules import ModuleDirectory
@@ -46,6 +47,15 @@ def create_server(controller, port=8876, deep_port=8877):
                 self.send(200, controller.maps.snapshot(include_cells=True))
             elif self.path == '/api/v1/modules':
                 self.send(200, modules.snapshot())
+            elif self.path == '/api/history':
+                self.send(200, {'runs':controller.history.list(),'error':controller.history.error})
+            elif re.fullmatch(r'/api/history/[0-9a-f]{24}',self.path):
+                try:
+                    self.send(200,controller.history.get(self.path.rsplit('/',1)[1]))
+                except KeyError:
+                    self.send(404,{'error':'Запись истории не найдена'})
+                except (ValueError,OSError):
+                    self.send(503,{'error':'Не удалось прочитать историю'})
             elif self.path == '/favicon.ico':
                 self.send(204, b'')
             else:
@@ -78,8 +88,8 @@ def create_server(controller, port=8876, deep_port=8877):
                 elif self.path == '/api/disconnect' and not value:
                     controller.disconnect()
                     result = {'accepted': True}
-                elif self.path == '/api/command' and set(value) == {'action', 'request_id'}:
-                    result = controller.command(value['action'], value['request_id'])
+                elif self.path == '/api/command' and set(value) in ({'action', 'request_id'}, {'action', 'request_id', 'parameters'}):
+                    result = controller.command(value['action'], value['request_id'], value.get('parameters'))
                 else:
                     self.send(404, {'error': 'Неизвестное действие'})
                     return

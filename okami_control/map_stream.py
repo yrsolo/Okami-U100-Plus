@@ -9,7 +9,7 @@ import threading
 import time
 
 from okami_local.maps import MAGIC, TAGS, MAX_FRAME, decode_frame, iter_frames
-from .geometry import project_navigation
+from .geometry import project_navigation, protocol_to_raster
 
 
 class MapStream:
@@ -18,6 +18,7 @@ class MapStream:
         self.recording = Path(recording) if recording else None
         self.recorded_bytes = 0
         self.firmware_supported = False
+        self.previous_trajectories = []
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.thread = None
@@ -30,6 +31,47 @@ class MapStream:
     def set_firmware_compatibility(self, supported):
         with self.lock:
             self.firmware_supported = bool(supported)
+
+    def preserve_trajectory(self):
+        """Keep the last cleaning path before a navigation command may reset it."""
+        with self.lock:
+            current = self.info['trajectory']
+            if current and current['source'] == 'live' and current['points']:
+                points = list(current['points'][-20000:])
+                if not self.previous_trajectories or self.previous_trajectories[-1] != points:
+                    self.previous_trajectories.append(points)
+                    self.previous_trajectories = self.previous_trajectories[-5:]
+
+    def clear_preserved_trajectories(self):
+        with self.lock:
+            self.previous_trajectories.clear()
+
+    def validate_command(self, action, parameters):
+        with self.lock:
+            grid = self.info['map']
+            if (not self.firmware_supported or self.info['source'] != 'live' or not grid or
+                    self.info['connection'] != 'connected' or
+                    not self.info['last_frame_at'] or time.time()-self.info['last_frame_at'] > 6):
+                raise ValueError('Нет свежей проверенной карты')
+            if parameters['map_version'] != grid['frame_id']:
+                raise ValueError('Система координат карты изменилась. Выделите область заново')
+            points = [protocol_to_raster(grid['metadata'], p) for p in parameters['points']]
+            width, height = grid['width'], grid['height']
+            if any(not (0 <= x < width and 0 <= y < height) for x, y in points):
+                raise ValueError('Точка находится за границами карты')
+            if action == 'goto':
+                cells = base64.b64decode(grid['cells_base64'])
+                x, y = map(round, points[0])
+                if any(not (0 <= xx < width and 0 <= yy < height) or cells[yy*width+xx] <= 128
+                       for xx in range(x-2,x+3) for yy in range(y-2,y+3)):
+                    raise ValueError('Выберите свободное место дальше от стен и неизвестной области')
+            if action in ('zone', 'forbidden'):
+                step = 2 if action == 'zone' else 4
+                for offset in range(0,len(points),step):
+                    group = points[offset:offset+step]
+                    minimum = 6 if action == 'zone' else 2
+                    if any(max(p[axis] for p in group)-min(p[axis] for p in group)<minimum for axis in (0,1)):
+                        raise ValueError('Выделенная область слишком мала')
 
     def load_capture(self, path):
         path = Path(path)
@@ -76,8 +118,16 @@ class MapStream:
                 groups = lines['groups'] if lines and lines['source'] == 'live' else []
                 navigation = project_navigation(value['map']['metadata'], points, groups)
                 if navigation:
+                    past = []
+                    for segment in self.previous_trajectories:
+                        projected = project_navigation(value['map']['metadata'], segment, [])
+                        if projected and projected['points'] != navigation['points']:
+                            past.extend(projected['points'])
+                            past.append(None)
+                    if past:
+                        navigation['points'] = past + navigation['points']
                     navigation.update(received_at=trajectory['received_at'] if points else None,
-                                      source='live', trajectory_version=trajectory['version'] if points else None,
+                                      source='live', trajectory_version=hashlib.sha256(repr((self.previous_trajectories, trajectory['version'] if points else None)).encode()).hexdigest(),
                                       cleaning_version=lines['version'] if groups else None)
                     if not include_cells:
                         navigation.pop('points')
@@ -123,6 +173,7 @@ class MapStream:
                 self.info.update(version=hashlib.sha256(cells+struct.pack('<6i', *frame['metadata_i32'])).hexdigest(),
                     last_map_at=now, source=source,
                     map={'width': width, 'height': height, 'metadata': frame['metadata_i32'],
+                         'frame_id': hashlib.sha256(struct.pack('<4i', *frame['metadata_i32'][2:])).hexdigest()[:24],
                          'cells_base64': base64.b64encode(cells).decode(),
                          'cell_values': sorted(set(cells)), 'geometry_verified': False})
 

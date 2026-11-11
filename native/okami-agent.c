@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,15 +23,15 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "0.2.0"
+#define VERSION "0.3.0"
 #define APP "/root/app_server/wifi_app_server_grit"
 #define APP_MD5 "0afa5c641d1ce08bfa2f37a595d96461"
-#define LIMIT 512
+#define LIMIT 2048
 #define CACHE 64
 static int allow_commands, compatible, lab_mode;
 static char session[33];
-struct request { char id[65], op[33], action[33]; };
-struct cached { char id[65], action[33], reply[512]; };
+struct request { char id[65], op[33], action[33], argument[1025]; };
+struct cached { char id[65], action[33], argument[1025], reply[512]; };
 static struct cached cache[CACHE];
 static unsigned next_cache;
 static double last_command;
@@ -151,6 +152,28 @@ static void queue_json(int project) {
                project, id, (unsigned long)info.msg_qnum, (unsigned long)info.msg_qbytes);
     }
 }
+static void configuration_json(pid_t app) {
+    uint32_t pointer=0, after=0, count=0, again=0;
+    float points[120], second[120];
+    int valid=compatible && app && !process_memory(app,0x43e28,&pointer,4) &&
+        pointer>=0x10000 && pointer<0xc0000000 && !(pointer&3) &&
+        !process_memory(app,pointer,&count,4) && count<=15 &&
+        !process_memory(app,pointer+4,points,count*32) &&
+        !process_memory(app,pointer+4,second,count*32) &&
+        !memcmp(points,second,count*32) &&
+        !process_memory(app,pointer,&again,4) && count==again &&
+        !process_memory(app,0x43e28,&after,4) && pointer==after;
+    if (valid) for (uint32_t i=0;i<count*8;++i)
+        if (!isfinite(points[i]) || points[i]<-32767 || points[i]>32767) valid=0;
+    printf(",\"map_configuration\":{\"forbidden_available\":%s,\"source\":\"app_server_config_cache\"",valid?"true":"false");
+    if (valid) {
+        fputs(",\"forbidden_points\":[",stdout);
+        for (uint32_t i=0;i<count*4;++i)
+            printf("%s[%.0f,%.0f]",i?",":"",points[2*i],-points[2*i+1]);
+        putchar(']');
+    }
+    putchar('}');
+}
 static void inspect(const char *id) {
     pid_t app = find_process("wifi_app_server_grit"), slam = find_process("demo_rplidar");
     pid_t rescue = find_process("rescue");
@@ -178,9 +201,11 @@ static void inspect(const char *id) {
                "\"state_raw\":%u,\"work_status\":\"%s\",\"paused\":%s,\"battery_percent\":%u,"
                "\"fan_raw\":%u,\"water_raw\":%u,\"error_raw\":%u,\"clean_area_raw\":%u,\"clean_time_raw\":%u",
                initialized ? "true":"false", first[0], state_name(first[0], paused), paused ? "true":"false",
-               first[3], first[1], first[2], first[4], first[9], first[10]);
+               first[3], first[1], first[2], first[11], first[9], first[10]);
     }
-    puts("}}");
+    putchar('}');
+    configuration_json(app);
+    puts("}");
 }
 static void whitespace(const char **p) { while (isspace((unsigned char)**p)) ++*p; }
 static int string_field(const char **p, char *out, size_t length) {
@@ -202,7 +227,7 @@ static int parse(const char *line, struct request *request) {
     whitespace(&p);
     if (*p++ != '{') return -1;
     for (;;) {
-        char key[32], value[65];
+        char key[32], value[1025];
         whitespace(&p);
         if (string_field(&p,key,sizeof(key))) return -1;
         whitespace(&p);
@@ -210,9 +235,10 @@ static int parse(const char *line, struct request *request) {
         whitespace(&p);
         if (string_field(&p,value,sizeof(value))) return -1;
         unsigned bit;
-        if (!strcmp(key,"id")) { bit=1; strcpy(request->id,value); }
+        if (!strcmp(key,"id") && strlen(value)<sizeof(request->id)) { bit=1; strcpy(request->id,value); }
         else if (!strcmp(key,"op") && strlen(value)<sizeof(request->op)) { bit=2; strcpy(request->op,value); }
         else if (!strcmp(key,"action") && strlen(value)<sizeof(request->action)) { bit=4; strcpy(request->action,value); }
+        else if (!strcmp(key,"argument")) { bit=8; strcpy(request->argument,value); }
         else return -1;
         if (fields & bit) return -1;
         fields |= bit;
@@ -226,15 +252,77 @@ static int parse(const char *line, struct request *request) {
         if (!isalnum((unsigned char)*s) && *s!='-' && *s!='_' && *s!='.') return -1;
     return 0;
 }
+static int coordinates(const char *text, int *values) {
+    int count=0;
+    while (*text) {
+        if (count==120 || (!isdigit((unsigned char)*text) && *text!='-')) return -1;
+        char *end;
+        errno=0;
+        long value=strtol(text,&end,10);
+        if (end==text || errno || value < -32767 || value > 32767 || (*end && *end!=',')) return -1;
+        values[count++]=(int)value;
+        text=end;
+        if (*text==',') { ++text; if (!*text) return -1; }
+    }
+    return count;
+}
+static int build_command(const struct request *request, char *body, size_t size) {
+    const char *action=request->action, *arg=request->argument, *value=NULL;
+    if (!strcmp(action,"clean")) value="AutoClean";
+    else if (!strcmp(action,"pause")) value="Pause";
+    else if (!strcmp(action,"dock")) value="BackCharging";
+    if (value) {
+        if (*arg) return -1;
+        snprintf(body,size,"{\"ProtocolVersion\":\"1.0\",\"WorkStatus\":\"%s\"}",value);
+        return 0;
+    }
+    if (!strcmp(action,"fan") || !strcmp(action,"water")) {
+        int fan=!strcmp(action,"fan");
+        int valid=fan ? (!strcmp(arg,"Quiet") || !strcmp(arg,"Normal") || !strcmp(arg,"Strong")):
+            (!strcmp(arg,"Low") || !strcmp(arg,"Default") || !strcmp(arg,"High") || !strcmp(arg,"Max"));
+        if (!valid) return -1;
+        snprintf(body,size,"{\"ProtocolVersion\":\"1.0\",\"%s\":\"%s\"}",fan?"FanStatus":"WaterLevel",arg);
+        return 0;
+    }
+    int points[120], count=coordinates(arg,points);
+    if (!strcmp(action,"goto") && count==2) {
+        snprintf(body,size,"{\"ProtocolVersion\":\"1.0\",\"WorkStatus\":\"PlanningLocation\",\"goto_point\":[%d,%d]}",points[0],points[1]);
+        return 0;
+    }
+    int xs[60], ys[60], n=0;
+    if (!strcmp(action,"zone") && count>=4 && count<=20 && count%4==0) {
+        for (int i=0;i<count;i+=4) {
+            int x0=points[i], y0=points[i+1], x1=points[i+2], y1=points[i+3];
+            if (abs(x1-x0)<6 || abs(y1-y0)<6) return -1;
+            xs[n]=x0;ys[n++]=y0;xs[n]=x1;ys[n++]=y0;
+            xs[n]=x1;ys[n++]=y1;xs[n]=x0;ys[n++]=y1;
+        }
+    } else if (!strcmp(action,"forbidden") && count>=0 && count%8==0) {
+        n=count/2;
+        for (int i=0;i<n;++i) { xs[i]=points[2*i];ys[i]=points[2*i+1]; }
+        for (int i=0;i<n;i+=4)
+            if (xs[i]!=xs[i+3] || xs[i+1]!=xs[i+2] || ys[i]!=ys[i+1] || ys[i+2]!=ys[i+3] ||
+                abs(xs[i]-xs[i+1])<2 || abs(ys[i]-ys[i+3])<2) return -1;
+    } else return -1;
+    const char *prefix=!strcmp(action,"zone")?"planning_rect":"forbidden_zone";
+    size_t used=(size_t)snprintf(body,size,"{\"ProtocolVersion\":\"1.0\"%s,\"%s_x\":[",
+        !strcmp(action,"zone")?",\"WorkStatus\":\"PlanningRect\"":"",prefix);
+    for (int axis=0;axis<2;++axis) {
+        for (int i=0;i<n;++i) {
+            if (used>=size) return -1;
+            used+=(size_t)snprintf(body+used,size-used,"%s%d",i?",":"",axis?ys[i]:xs[i]);
+        }
+        if (used>=size) return -1;
+        used+=(size_t)snprintf(body+used,size-used,axis?"]}":"],\"%s_y\":[",prefix);
+    }
+    return used<size?0:-1;
+}
 static void command(const struct request *request) {
-    const char *value;
-    if (!strcmp(request->action,"clean")) value="AutoClean";
-    else if (!strcmp(request->action,"pause")) value="Pause";
-    else if (!strcmp(request->action,"dock")) value="BackCharging";
-    else { error_reply(request->id,"unsupported_action"); return; }
+    char body[2048];
+    if (build_command(request,body,sizeof(body))) { error_reply(request->id,"unsupported_action_or_parameters"); return; }
     for (unsigned i=0; i<CACHE; ++i) {
         if (!strcmp(cache[i].id,request->id)) {
-            if (strcmp(cache[i].action,request->action)) error_reply(request->id,"request_id_conflict");
+            if (strcmp(cache[i].action,request->action) || strcmp(cache[i].argument,request->argument)) error_reply(request->id,"request_id_conflict");
             else puts(cache[i].reply);
             return;
         }
@@ -259,9 +347,10 @@ static void command(const struct request *request) {
     struct { long type; char body[4096]; } message;
     memset(&message,0,sizeof(message));
     message.type=1;
-    snprintf(message.body,sizeof(message.body),"{\"ProtocolVersion\":\"1.0\",\"WorkStatus\":\"%s\"}",value);
+    memcpy(message.body,body,strlen(body));
     struct cached *saved=&cache[next_cache++%CACHE];
     strcpy(saved->id,request->id); strcpy(saved->action,request->action);
+    strcpy(saved->argument,request->argument);
     int result=msgsnd(queue,&message,sizeof(message.body),IPC_NOWAIT);
     int code=errno;
     last_command=now;

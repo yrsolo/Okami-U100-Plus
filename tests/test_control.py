@@ -58,7 +58,7 @@ class FakeTransport:
     def connect(self):
         return {'session': 'fixture'}
 
-    def request(self, operation, request_id=None, action=None):
+    def request(self, operation, request_id=None, action=None, argument=None):
         if operation == 'inspect':
             return {'ok': True, 'session': 'fixture', 'commands_enabled': self.enabled, 'compatible': True,
                     'telemetry': {'available': True, 'initialized': True,
@@ -66,7 +66,8 @@ class FakeTransport:
         self.sent.append((request_id, action))
         if self.fail_send:
             raise ConnectionError('fixture connection lost after send')
-        self.state = {'clean': 'AutoClean', 'pause': 'Pause', 'dock': 'BackCharging'}[action]
+        self.state = {'clean': 'AutoClean', 'pause': 'Pause', 'dock': 'BackCharging',
+                      'goto': 'PlanningLocation'}[action]
         return {'ok': True, 'result': 'queued'}
 
     def close(self):
@@ -90,7 +91,7 @@ class ControllerTests(unittest.TestCase):
 
     def start(self, transport):
         self.controller = Controller({'robot_host': '192.168.1.50'}, 'unused',
-            Path(self.directory.name) / 'ledger.sqlite3', transport=transport)
+            Path(self.directory.name) / 'ledger.sqlite3', transport=transport, enable_spatial=True)
         self.controller.connect()
         wait_for(lambda: self.controller.connection == 'connected')
 
@@ -111,6 +112,21 @@ class ControllerTests(unittest.TestCase):
         result = self.controller.ledger.get('request-1')
         self.assertEqual(result['detail']['confirmation'], 'observed_state')
         self.assertEqual(transport.sent, [('request-1', 'clean')])
+
+    def test_goto_confirmation_only_claims_that_navigation_mode_started(self):
+        transport = FakeTransport()
+        self.start(transport)
+        self.controller.command('goto', 'target-1', {'map_version':'fixture','points':[[10,20]]})
+        wait_for(lambda: self.controller.ledger.get('target-1')['status'] == 'confirmed')
+        self.assertEqual(self.controller.ledger.get('target-1')['detail']['confirmation'], 'mode_started')
+
+    def test_unqualified_spatial_command_is_disabled(self):
+        transport = FakeTransport()
+        self.start(transport)
+        self.controller.enable_spatial = False
+        with self.assertRaises(ValueError):
+            self.controller.command('zone', 'target-2', {'map_version':'fixture','points':[[10,20],[20,30]]})
+        self.assertEqual(transport.sent, [])
 
     def test_default_diagnostics_cannot_send_a_command(self):
         transport = FakeTransport(enabled=False)

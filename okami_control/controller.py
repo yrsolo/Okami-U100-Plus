@@ -4,26 +4,39 @@ import queue
 import re
 import threading
 import time
+from pathlib import Path
 
 from .ledger import CommandLedger
 from .map_stream import MapStream
 from .transport import RobotSSH
+from .commands import ACTIONS, FAN, WATER, SPATIAL, validate, argument
+from .history import CleaningHistory
 
 TARGETS = {'clean': {'AutoClean'}, 'pause': {'Pause'},
-           'dock': {'BackCharging', 'PileCharging', 'DirCharging'}}
+           'dock': {'BackCharging', 'PileCharging', 'DirCharging'},
+           'zone': {'PlanningRect'}, 'goto': {'PlanningLocation'}}
 ACTIVE = {'AutoClean', 'PlanningRect', 'SpotClean', 'SelectClean',
           'PlanningLocation', 'DirectionControl', 'BackCharging'}
 ALLOWED = {'clean': {'Standby', 'Pause', 'PileCharging', 'DirCharging'},
            'pause': ACTIVE, 'dock': (ACTIVE - {'BackCharging'}) | {'Standby', 'Pause'}}
-ACTION_NAMES = {'clean': 'Уборка', 'pause': 'Пауза', 'dock': 'На базу'}
+ALLOWED.update(fan=ACTIVE | {'Standby', 'Pause', 'PileCharging', 'DirCharging'},
+               water=ACTIVE | {'Standby', 'Pause', 'PileCharging', 'DirCharging'})
+for action in SPATIAL:
+    ALLOWED[action] = {'Standby', 'Pause', 'PileCharging', 'DirCharging'}
+ACTION_NAMES = {'clean': 'Уборка', 'pause': 'Пауза', 'dock': 'На базу',
+                'fan': 'Всасывание', 'water': 'Вода', 'goto': 'К точке',
+                'zone': 'Уборка зоны', 'forbidden': 'Запретные зоны'}
 
 
 class Controller:
-    def __init__(self, settings, agent, database, enable_commands=False, transport=None, map_stream=None):
+    def __init__(self, settings, agent, database, enable_commands=False, transport=None, map_stream=None,
+                 enable_spatial=False):
         self.settings = settings
+        self.enable_spatial = enable_spatial
         self.lock = threading.RLock()
         self.transport = transport or RobotSSH(settings, agent, enable_commands)
         self.ledger = CommandLedger(database)
+        self.history = CleaningHistory(Path(database).with_name('cleaning-history.sqlite3'))
         self.maps = map_stream or MapStream(settings['robot_host'])
         self.stop_event = threading.Event()
         self.tasks = queue.Queue(maxsize=8)
@@ -56,19 +69,22 @@ class Controller:
             self.wanted = False
         self.tasks.put_nowait(('disconnect', None))
 
-    def command(self, action, identifier):
-        if action not in TARGETS or not isinstance(identifier, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', identifier):
+    def command(self, action, identifier, parameters=None):
+        if action not in ACTIONS or not isinstance(identifier, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', identifier):
             raise ValueError('Неизвестная команда или некорректный идентификатор')
+        parameters = validate(action, parameters)
         with self.lock:
             existing = self.ledger.get(identifier)
             if existing:
-                if existing['action'] != action:
+                if existing['action'] != action or existing['parameters'] != parameters:
                     raise ValueError('Идентификатор уже используется другой командой')
                 return existing
             reason = self.command_block(action)
             if reason:
                 raise ValueError(reason)
-            value, created = self.ledger.create(identifier, action)
+            if action in SPATIAL:
+                self.maps.validate_command(action, parameters)
+            value, created = self.ledger.create(identifier, action, parameters)
             if created:
                 self.tasks.put_nowait(('command', value))
             return value
@@ -83,9 +99,13 @@ class Controller:
             return 'Управление отключено при запуске приложения'
         if not diagnostic.get('compatible'):
             return 'Сборка прошивки не подтверждена'
+        if action in {'zone', 'forbidden'} and not self.enable_spatial:
+            return 'Команды карты ещё проходят проверку'
         telemetry = diagnostic.get('telemetry') or {}
         if not telemetry.get('available') or not telemetry.get('initialized'):
             return 'Состояние робота ещё не готово'
+        if action == 'water' and telemetry.get('water_raw') == 11:
+            return 'Модуль воды не обнаружен'
         if telemetry.get('work_status') not in ALLOWED[action]:
             return 'Команда недоступна в текущем состоянии'
         if check_busy:
@@ -105,8 +125,9 @@ class Controller:
                     'stale': not healthy, 'diagnostics': self.latest,
                     'telemetry': (self.latest or {}).get('telemetry'),
                     'commands_enabled': healthy and bool((self.latest or {}).get('commands_enabled')),
+                    'command_coordinate_model': 'u100-app-axes-v1',
                     'command_availability': {action: {'enabled': not (reason := self.command_block(action)),
-                                                     'reason': reason} for action in TARGETS},
+                                                     'reason': reason} for action in ACTIONS},
                     'commands': self.ledger.recent(), 'events': list(self.events), 'map': self.maps.snapshot()}
 
     def poll(self):
@@ -114,14 +135,29 @@ class Controller:
         if not value.get('ok') or value.get('session') != self.session:
             raise RuntimeError('Сеанс помощника изменился')
         self.maps.set_firmware_compatibility(value.get('compatible'))
+        snapshot = self.maps.snapshot(include_cells=True)
+        if isinstance(snapshot, dict):
+            self.history.observe(value, snapshot)
         with self.lock:
             self.latest, self.received_at = value, time.time()
             state = value.get('telemetry', {})
             for identifier, pending in list(self.pending.items()):
-                if state.get('available') and state.get('initialized') and state.get('work_status') in TARGETS[pending['action']]:
+                action, parameters = pending['action'], pending.get('parameters', {})
+                matched = state.get('work_status') in TARGETS.get(action, set())
+                if action in ('fan', 'water'):
+                    expected = (FAN if action == 'fan' else WATER)[parameters['level']]
+                    matched = state.get(action+'_raw') == expected
+                config = value.get('map_configuration') or {}
+                if action == 'forbidden':
+                    matched = config.get('forbidden_available') and config.get('forbidden_points') == parameters['points']
+                if state.get('available') and state.get('initialized') and matched:
+                    confirmation = ('app_config_cache' if action == 'forbidden' else
+                                    'mode_started' if action in ('goto', 'zone') else 'observed_state')
                     self.ledger.update(identifier, 'confirmed', {'work_status': state['work_status'],
-                                      'source': state['source'], 'confirmation': 'observed_state'})
-                    self.event(ACTION_NAMES[pending['action']] + ': состояние подтверждено')
+                                      'source': config['source'] if action == 'forbidden' else state['source'],
+                                      'confirmation': confirmation})
+                    suffix = 'режим включён' if confirmation == 'mode_started' else 'состояние подтверждено'
+                    self.event(ACTION_NAMES[action] + ': ' + suffix)
                     del self.pending[identifier]
                 elif time.monotonic() >= pending['deadline']:
                     self.ledger.update(identifier, 'unknown', {'reason': 'state_not_confirmed'})
@@ -170,12 +206,24 @@ class Controller:
                             for identifier in list(self.pending):
                                 self.ledger.update(identifier, 'unknown', {'reason': 'superseded_by_pause'})
                             self.pending.clear()
+                        if value['action'] in SPATIAL:
+                            try:
+                                self.maps.validate_command(value['action'], value['parameters'])
+                            except ValueError as error:
+                                self.ledger.update(sending, 'rejected', {'reason': str(error)})
+                                continue
                     self.ledger.update(sending, 'sending')
-                    response = self.transport.request('command', request_id=sending, action=value['action'])
+                    if value['action'] == 'goto':
+                        self.maps.preserve_trajectory()
+                    elif value['action'] == 'zone' or (value['action'] == 'clean' and
+                            (self.latest or {}).get('telemetry', {}).get('work_status') != 'Pause'):
+                        self.maps.clear_preserved_trajectories()
+                    response = self.transport.request('command', request_id=sending, action=value['action'],
+                                                      argument=argument(value['action'], value['parameters']))
                     if response.get('ok') and response.get('result') == 'queued':
                         self.ledger.update(sending, 'queued')
                         with self.lock:
-                            self.pending[sending] = {'action': value['action'], 'deadline': time.monotonic()+12}
+                            self.pending[sending] = {'action': value['action'], 'parameters': value['parameters'], 'deadline': time.monotonic()+12}
                         self.event(ACTION_NAMES[value['action']] + ': передана роботу')
                     else:
                         self.ledger.update(sending, 'rejected', {'reason': response.get('error', 'unexpected_reply')})
@@ -204,3 +252,4 @@ class Controller:
         self.maps.stop()
         self.mark_unknown()
         self.ledger.close()
+        self.history.close()

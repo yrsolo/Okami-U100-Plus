@@ -34,7 +34,7 @@ if args.testing:
     command.insert(1, '-DOKAMI_TESTING=1')
 subprocess.run(command, env=environment, check=True)
 version = subprocess.check_output([args.compiler, '--version'], env=environment, text=True).splitlines()[0]
-manifest = {'version': '0.2.0', 'testing': args.testing, 'architecture': 'armv7 hard-float',
+manifest = {'version': '0.3.0', 'testing': args.testing, 'architecture': 'armv7 hard-float',
             'static': True, 'file': target.name, 'bytes': target.stat().st_size,
             'sha256': hashlib.sha256(target.read_bytes()).hexdigest(),
             'source_sha256': hashlib.sha256((ROOT / 'native/okami-agent.c').read_bytes()).hexdigest(),

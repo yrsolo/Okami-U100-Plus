@@ -12,20 +12,23 @@ class CommandLedger:
         self.lock = threading.RLock()
         self.database = sqlite3.connect(path, check_same_thread=False)
         self.database.execute('CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY, action TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL, detail TEXT NOT NULL)')
+        if 'parameters' not in {row[1] for row in self.database.execute('PRAGMA table_info(commands)')}:
+            self.database.execute("ALTER TABLE commands ADD COLUMN parameters TEXT NOT NULL DEFAULT '{}'")
         self.database.execute("UPDATE commands SET status='unknown', detail=? WHERE status IN ('pending','sending','queued')",
                               (json.dumps({'reason': 'controller_restarted'}),))
         self.database.commit()
 
-    def create(self, identifier, action):
+    def create(self, identifier, action, parameters=None):
+        parameters = parameters or {}
         with self.lock:
             existing = self.get(identifier)
             if existing:
-                if existing['action'] != action:
+                if existing['action'] != action or existing['parameters'] != parameters:
                     raise ValueError('Этот идентификатор уже относится к другой команде')
                 return existing, False
             now = time.time()
-            self.database.execute('INSERT INTO commands VALUES (?,?,?,?,?,?)',
-                                  (identifier, action, 'pending', now, now, '{}'))
+            self.database.execute('INSERT INTO commands VALUES (?,?,?,?,?,?,?)',
+                                  (identifier, action, 'pending', now, now, '{}', json.dumps(parameters, sort_keys=True)))
             self.database.commit()
             return self.get(identifier), True
 
@@ -43,8 +46,8 @@ class CommandLedger:
 
     @staticmethod
     def decode(row):
-        return dict(zip(('id', 'action', 'status', 'created', 'updated', 'detail'),
-                        (*row[:5], json.loads(row[5]))))
+        return dict(zip(('id', 'action', 'status', 'created', 'updated', 'detail', 'parameters'),
+                        (*row[:5], json.loads(row[5]), json.loads(row[6]))))
 
     def recent(self):
         with self.lock:

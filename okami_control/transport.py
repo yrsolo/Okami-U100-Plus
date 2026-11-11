@@ -84,11 +84,13 @@ fi
             raise ValueError('Некорректный ответ помощника')
         return value
 
-    def request(self, operation, *, request_id=None, action=None):
+    def request(self, operation, *, request_id=None, action=None, argument=None):
         identifier = request_id or secrets.token_hex(16)
         value = {'id': identifier, 'op': operation}
         if action is not None:
             value['action'] = action
+        if argument is not None:
+            value['argument'] = argument
         self.channel.sendall(json.dumps(value, separators=(',', ':')).encode() + b'\n')
         response = self.read()
         if response.get('id') != identifier:

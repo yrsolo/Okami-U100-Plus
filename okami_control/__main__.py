@@ -20,13 +20,16 @@ def main():
     parser.add_argument('--deep-port', type=int, default=8877, help='Optional independent deep-module HTTP worker')
     parser.add_argument('--no-browser', action='store_true')
     parser.add_argument('--no-connect', action='store_true')
-    parser.add_argument('--enable-commands', action='store_true', help='Enable experimental clean/pause/dock API')
+    parser.add_argument('--enable-commands', action='store_true', help='Enable cleaning and map commands')
+    parser.add_argument('--enable-spatial-commands', action='store_true',
+                        help='Enable map commands during coordinate verification')
     args = parser.parse_args()
     if not 1024 <= args.port <= 65535:
         parser.error('Port must be 1024–65535')
     settings = load(args.config, require_setup=False)
     controller = Controller(settings, args.agent, args.database, args.enable_commands,
-                            map_stream=MapStream(settings['robot_host'], args.map_recording))
+                            map_stream=MapStream(settings['robot_host'], args.map_recording),
+                            enable_spatial=args.enable_commands or args.enable_spatial_commands)
     if args.map_capture:
         controller.maps.load_capture(args.map_capture)
     server = create_server(controller, args.port, args.deep_port)
