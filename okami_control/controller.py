@@ -2,8 +2,10 @@
 from collections import deque
 import queue
 import re
+import sqlite3
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from .ledger import CommandLedger
@@ -11,7 +13,9 @@ from .map_stream import MapStream
 from .transport import RobotSSH
 from .commands import ACTIONS, FAN, WATER, SPATIAL, validate, argument
 from .history import CleaningHistory
+from .charging import ChargingEstimate
 
+RECONNECT_DELAY = 30
 TARGETS = {'clean': {'AutoClean'}, 'pause': {'Pause'},
            'dock': {'BackCharging', 'PileCharging', 'DirCharging'},
            'zone': {'PlanningRect'}, 'goto': {'PlanningLocation'}}
@@ -37,6 +41,12 @@ class Controller:
         self.transport = transport or RobotSSH(settings, agent, enable_commands)
         self.ledger = CommandLedger(database)
         self.history = CleaningHistory(Path(database).with_name('cleaning-history.sqlite3'))
+        self.charging_error = None
+        try:
+            self.charging = ChargingEstimate(Path(database).with_name('charging.sqlite3'))
+        except (OSError, sqlite3.Error):
+            self.charging = None
+            self.charging_error = 'Не удалось открыть данные оценки зарядки'
         self.maps = map_stream or MapStream(settings['robot_host'])
         self.stop_event = threading.Event()
         self.tasks = queue.Queue(maxsize=8)
@@ -48,6 +58,7 @@ class Controller:
         self.session = None
         self.events = deque(maxlen=60)
         self.pending = {}
+        self.goto_pause = None
         self.worker = threading.Thread(target=self.run, daemon=True, name='okami-control')
         self.worker.start()
 
@@ -67,6 +78,7 @@ class Controller:
     def disconnect(self):
         with self.lock:
             self.wanted = False
+            self.goto_pause = None
         self.tasks.put_nowait(('disconnect', None))
 
     def command(self, action, identifier, parameters=None):
@@ -86,6 +98,10 @@ class Controller:
                 self.maps.validate_command(action, parameters)
             value, created = self.ledger.create(identifier, action, parameters)
             if created:
+                if action == 'goto':
+                    self.goto_pause = {'id': identifier, 'started': False}
+                elif action in {'clean', 'pause', 'dock', 'zone'}:
+                    self.goto_pause = None
                 self.tasks.put_nowait(('command', value))
             return value
 
@@ -124,6 +140,8 @@ class Controller:
                     'error': self.last_error, 'received_at': self.received_at, 'age_s': age,
                     'stale': not healthy, 'diagnostics': self.latest,
                     'telemetry': (self.latest or {}).get('telemetry'),
+                    'charging_estimate': self.charging.estimate((self.latest or {}).get('telemetry') or {}) if healthy and self.charging and not self.charging_error else None,
+                    'charging_error': self.charging_error,
                     'commands_enabled': healthy and bool((self.latest or {}).get('commands_enabled')),
                     'command_coordinate_model': 'u100-app-axes-v1',
                     'command_availability': {action: {'enabled': not (reason := self.command_block(action)),
@@ -141,6 +159,11 @@ class Controller:
         with self.lock:
             self.latest, self.received_at = value, time.time()
             state = value.get('telemetry', {})
+            if self.charging and not self.charging_error:
+                try:
+                    self.charging.observe(state, self.received_at)
+                except (OSError, sqlite3.Error):
+                    self.charging_error = 'Не удалось сохранить данные оценки зарядки'
             for identifier, pending in list(self.pending.items()):
                 action, parameters = pending['action'], pending.get('parameters', {})
                 matched = state.get('work_status') in TARGETS.get(action, set())
@@ -161,22 +184,47 @@ class Controller:
                     del self.pending[identifier]
                 elif time.monotonic() >= pending['deadline']:
                     self.ledger.update(identifier, 'unknown', {'reason': 'state_not_confirmed'})
+                    if self.goto_pause and self.goto_pause['id'] == identifier:
+                        self.goto_pause = None
                     self.event('Команда доставлена, выполнение не подтверждено')
                     del self.pending[identifier]
+            guard = self.goto_pause
+            if guard and state.get('available') and state.get('initialized'):
+                status = state.get('work_status')
+                if status == 'PlanningLocation':
+                    guard['started'] = True
+                elif guard['started'] and status == 'AutoClean':
+                    # A single pause on an observed transition, never a replay after reconnect.
+                    self.goto_pause = None
+                    try:
+                        self.command('pause', 'goto-pause-' + uuid.uuid4().hex)
+                        self.event('После перехода включилась уборка: отправляем паузу')
+                    except (ValueError, queue.Full):
+                        self.event('Не удалось поставить робот на паузу после перехода')
+                elif guard['started'] and status != 'PlanningLocation':
+                    self.goto_pause = None
 
     def mark_unknown(self):
         with self.lock:
+            self.goto_pause = None
             for identifier in list(self.pending):
                 self.ledger.update(identifier, 'unknown', {'reason': 'connection_lost'})
             self.pending.clear()
 
     def run(self):
         next_poll = 0
+        retry_at = None
         while not self.stop_event.is_set():
             try:
                 task, value = self.tasks.get(timeout=0.15)
             except queue.Empty:
                 task = None
+            if task is None and retry_at is not None and time.monotonic() >= retry_at:
+                with self.lock:
+                    if self.wanted and self.connection == 'error':
+                        self.connection = 'connecting'
+                        task = 'connect'
+                retry_at = None
             sending = None
             try:
                 if task == 'connect':
@@ -187,8 +235,10 @@ class Controller:
                         self.connection = 'connected'
                     self.event('Подключение к роботу установлено')
                     self.maps.start()
+                    retry_at = None
                     next_poll = time.monotonic()+1
                 elif task == 'disconnect':
+                    retry_at = None
                     self.mark_unknown()
                     self.transport.close()
                     self.maps.stop()
@@ -201,6 +251,8 @@ class Controller:
                         reason = self.command_block(value['action'], check_busy=False)
                         if reason:
                             self.ledger.update(sending, 'rejected', {'reason': reason})
+                            if self.goto_pause and self.goto_pause['id'] == sending:
+                                self.goto_pause = None
                             continue
                         if value['action'] == 'pause':
                             for identifier in list(self.pending):
@@ -211,6 +263,8 @@ class Controller:
                                 self.maps.validate_command(value['action'], value['parameters'])
                             except ValueError as error:
                                 self.ledger.update(sending, 'rejected', {'reason': str(error)})
+                                if self.goto_pause and self.goto_pause['id'] == sending:
+                                    self.goto_pause = None
                                 continue
                     self.ledger.update(sending, 'sending')
                     if value['action'] == 'goto':
@@ -227,21 +281,26 @@ class Controller:
                         self.event(ACTION_NAMES[value['action']] + ': передана роботу')
                     else:
                         self.ledger.update(sending, 'rejected', {'reason': response.get('error', 'unexpected_reply')})
+                        with self.lock:
+                            if self.goto_pause and self.goto_pause['id'] == sending:
+                                self.goto_pause = None
                     sending = None
                     next_poll = 0
                 if self.connection == 'connected' and time.monotonic() >= next_poll:
                     self.poll()
-                    next_poll = time.monotonic()+1
+                    next_poll = time.monotonic()+(0.3 if self.goto_pause else 1)
             except Exception as error:
                 if sending:
                     self.ledger.update(sending, 'unknown', {'reason': 'connection_lost_during_send'})
                 self.mark_unknown()
                 self.transport.close()
-                self.maps.stop()
                 with self.lock:
                     self.connection = 'error'
-                    self.last_error = str(error) if isinstance(error, (OSError, ValueError, RuntimeError)) else 'Не удалось связаться с роботом'
-                self.event('Связь потеряна. Команды автоматически не повторяются')
+                    detail = str(error).strip()
+                    self.last_error = (type(error).__name__ + (': ' + detail if detail else ''))
+                    retry_at = time.monotonic()+RECONNECT_DELAY if self.wanted else None
+                self.event('Связь потеряна. Повторим подключение; команды не повторяются' if retry_at else
+                           'Связь потеряна. Команды автоматически не повторяются')
         self.transport.close()
         self.maps.stop()
 
@@ -253,3 +312,5 @@ class Controller:
         self.mark_unknown()
         self.ledger.close()
         self.history.close()
+        if self.charging:
+            self.charging.close()

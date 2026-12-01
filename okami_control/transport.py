@@ -59,11 +59,11 @@ fi
     def connect(self):
         self.close()
         try:
-            self.client = ssh.connect(self.settings)
+            self.client = ssh.connect(self.settings, timeout=20)
             self.client.get_transport().set_keepalive(20)
             remote = self.deploy()
-            self.channel = self.client.get_transport().open_session(timeout=5)
-            self.channel.settimeout(6)
+            self.channel = self.client.get_transport().open_session(timeout=20)
+            self.channel.settimeout(20)
             self.channel.exec_command(remote + ' --stdio' + (' --allow-commands' if self.enable_commands else ''))
             self.reader = self.channel.makefile('rb')
             hello = self.read()

@@ -15,12 +15,12 @@ def legacy_classes():
     return LegacyRSAKey, LegacyTransport
 
 
-def connect(config, bootstrap=False, via_phone=False, rescue=False):
+def connect(config, bootstrap=False, via_phone=False, rescue=False, timeout=5):
     import paramiko
     from . import adb
     target = "192.168.101.1" if rescue else config["robot_host"]
     port = 2222 if bootstrap else 22
-    stream = adb.tcp(config, target, port) if via_phone else socket.create_connection((target, port), timeout=5)
+    stream = adb.tcp(config, target, port) if via_phone else socket.create_connection((target, port), timeout=timeout)
     client = paramiko.SSHClient()
     try:
         key_directory = Path(config.get('identity_directory', LOCAL))
@@ -30,7 +30,7 @@ def connect(config, bootstrap=False, via_phone=False, rescue=False):
         key = key_class.from_private_key_file(str(key_directory / ("bootstrap_rsa" if bootstrap else "client_rsa")))
         client.connect(config.get("identity_host", config["robot_host"]), port=port, username="root", pkey=key,
                        allow_agent=False, look_for_keys=False, sock=stream,
-                       timeout=5, banner_timeout=8, auth_timeout=8, transport_factory=transport_class)
+                       timeout=timeout, banner_timeout=max(8, timeout), auth_timeout=max(8, timeout), transport_factory=transport_class)
         return client
     except BaseException:
         client.close()

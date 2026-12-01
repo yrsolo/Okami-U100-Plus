@@ -141,16 +141,35 @@ static const char *state_name(uint32_t state, uint32_t paused) {
 static void error_reply(const char *id, const char *error) {
     printf("{\"id\":\"%s\",\"ok\":false,\"error\":\"%s\"}\n", id, error);
 }
-static void queue_json(int project) {
-    key_t key = ftok("/", project);
-    int id = key == (key_t)-1 ? -1 : msgget(key, 0);
-    struct msqid_ds info;
-    if (id < 0 || msgctl(id, IPC_STAT, &info)) {
-        printf("{\"project\":%d,\"available\":false}", project);
-    } else {
-        printf("{\"project\":%d,\"available\":true,\"id\":%d,\"messages\":%lu,\"capacity\":%lu}",
-               project, id, (unsigned long)info.msg_qnum, (unsigned long)info.msg_qbytes);
+static int queues_json(void) {
+    FILE *stream = fopen("/proc/sysvipc/msg", "r");
+    if (!stream) return -1;
+    char line[512];
+    if (!fgets(line, sizeof(line), stream)) { fclose(stream); return -1; }
+    int count=0, total=0;
+    key_t root_key=ftok("/", 1);
+    while (fgets(line, sizeof(line), stream)) {
+        long long key;
+        int id, sender, receiver;
+        unsigned int perms;
+        unsigned long bytes, messages;
+        if (sscanf(line, "%lld %d %o %lu %lu %d %d", &key, &id, &perms,
+                   &bytes, &messages, &sender, &receiver)!=7) continue;
+        ++total;
+        if (count>=24) continue;
+        struct msqid_ds info;
+        int stat_ok=msgctl(id, IPC_STAT, &info)==0;
+        if (count++) putchar(',');
+        printf("{\"id\":%d,\"available\":true,\"key\":%lld,\"project\":",id,key);
+        if (root_key!=(key_t)-1 && (((uint32_t)key & 0xffffffu)==((uint32_t)root_key & 0xffffffu)))
+            printf("%u",(unsigned)((uint32_t)key>>24));
+        else fputs("null",stdout);
+        printf(",\"messages\":%lu,\"bytes\":%lu,\"capacity\":",messages,bytes);
+        if (stat_ok) printf("%lu",(unsigned long)info.msg_qbytes); else fputs("null",stdout);
+        printf(",\"sender_pid\":%d,\"receiver_pid\":%d}",sender,receiver);
     }
+    fclose(stream);
+    return total;
 }
 static void configuration_json(pid_t app) {
     uint32_t pointer=0, after=0, count=0, again=0;
@@ -194,8 +213,9 @@ static void inspect(const char *id) {
            "\"uptime_s\":%.3f,\"processes\":{\"app_server\":%ld,\"slam\":%ld,\"rescue\":%ld},\"queues\":[",
            id, VERSION, session, (long)geteuid(), compatible ? "true":"false",
            allow_commands ? "true":"false", usage.ru_maxrss, monotonic(), (long)app, (long)slam, (long)rescue);
-    queue_json(1); putchar(','); queue_json(2); putchar(','); queue_json(14);
-    printf("],\"telemetry\":{\"available\":%s", status ? "true":"false");
+    int queue_count=queues_json();
+    printf("],\"queue_count\":%d,\"queues_truncated\":%s,\"telemetry\":{\"available\":%s",
+           queue_count, queue_count>24 ? "true":"false", status ? "true":"false");
     if (status) {
         printf(",\"source\":\"app_server_memory_snapshot\",\"initialized\":%s,"
                "\"state_raw\":%u,\"work_status\":\"%s\",\"paused\":%s,\"battery_percent\":%u,"

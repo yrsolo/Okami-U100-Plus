@@ -1,6 +1,8 @@
 import base64
 import http.client
 import json
+import sqlite3
+import struct
 from pathlib import Path
 import tempfile
 import threading
@@ -104,6 +106,39 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(value['status'], 'unknown')
         self.assertEqual(transport.sent, [('request-1', 'clean')])
 
+    def test_reconnect_after_loss_does_not_replay_command(self):
+        transport = FakeTransport(fail_send=True)
+        with patch('okami_control.controller.RECONNECT_DELAY', 0.1):
+            self.start(transport)
+            self.controller.command('clean', 'request-1')
+            wait_for(lambda: self.controller.ledger.get('request-1')['status'] == 'unknown')
+            transport.fail_send = False
+            wait_for(lambda: self.controller.connection == 'connected', timeout=4)
+            self.assertEqual(transport.sent, [('request-1', 'clean')])
+            self.assertEqual(self.controller.ledger.get('request-1')['status'], 'unknown')
+            self.maps.stop.assert_not_called()
+
+    def test_empty_timeout_error_is_visible(self):
+        class TimeoutTransport(FakeTransport):
+            def request(self, operation, request_id=None, action=None, argument=None):
+                if operation == 'command':
+                    raise TimeoutError()
+                return super().request(operation, request_id, action, argument)
+        self.start(TimeoutTransport())
+        self.controller.command('clean', 'request-1')
+        wait_for(lambda: self.controller.connection == 'error')
+        self.assertEqual(self.controller.last_error, 'TimeoutError')
+
+    def test_charge_estimator_failure_does_not_disconnect_or_block_commands(self):
+        transport = FakeTransport()
+        self.start(transport)
+        with patch.object(self.controller.charging, 'observe', side_effect=sqlite3.OperationalError('disk')):
+            self.controller.poll()
+        self.assertEqual(self.controller.connection, 'connected')
+        self.assertIsNotNone(self.controller.snapshot()['charging_error'])
+        self.controller.command('clean', 'request-1')
+        wait_for(lambda: self.controller.ledger.get('request-1')['status'] == 'confirmed')
+
     def test_state_confirmation_is_separate_from_transport_ack(self):
         transport = FakeTransport()
         self.start(transport)
@@ -119,6 +154,49 @@ class ControllerTests(unittest.TestCase):
         self.controller.command('goto', 'target-1', {'map_version':'fixture','points':[[10,20]]})
         wait_for(lambda: self.controller.ledger.get('target-1')['status'] == 'confirmed')
         self.assertEqual(self.controller.ledger.get('target-1')['detail']['confirmation'], 'mode_started')
+
+    def test_goto_followed_by_cleaning_gets_one_automatic_pause(self):
+        transport = FakeTransport()
+        self.start(transport)
+        self.controller.command('goto', 'target-1', {'map_version':'fixture','points':[[10,20]]})
+        wait_for(lambda: self.controller.ledger.get('target-1')['status'] == 'confirmed')
+        self.assertEqual([action for _, action in transport.sent], ['goto'])
+        transport.state = 'AutoClean'
+        wait_for(lambda: any(action == 'pause' for _, action in transport.sent), timeout=4)
+        wait_for(lambda: transport.state == 'Pause')
+        self.assertEqual([action for _, action in transport.sent], ['goto', 'pause'])
+
+    def test_manual_dock_cancels_pending_goto_pause(self):
+        transport = FakeTransport()
+        self.start(transport)
+        self.controller.command('goto', 'target-1', {'map_version':'fixture','points':[[10,20]]})
+        wait_for(lambda: self.controller.ledger.get('target-1')['status'] == 'confirmed')
+        self.controller.command('dock', 'dock-1')
+        wait_for(lambda: transport.state == 'BackCharging')
+        transport.state = 'AutoClean'
+        self.controller.poll()
+        self.assertEqual([action for _, action in transport.sent], ['goto', 'dock'])
+
+    def test_connection_loss_clears_goto_pause(self):
+        transport = FakeTransport()
+        self.start(transport)
+        self.controller.command('goto', 'target-1', {'map_version':'fixture','points':[[10,20]]})
+        wait_for(lambda: self.controller.ledger.get('target-1')['status'] == 'confirmed')
+        self.controller.mark_unknown()
+        transport.state = 'AutoClean'
+        self.controller.poll()
+        self.assertEqual([action for _, action in transport.sent], ['goto'])
+
+    def test_goto_that_already_ends_in_pause_does_not_send_another(self):
+        transport = FakeTransport()
+        self.start(transport)
+        self.controller.command('goto', 'target-1', {'map_version':'fixture','points':[[10,20]]})
+        wait_for(lambda: self.controller.ledger.get('target-1')['status'] == 'confirmed')
+        transport.state = 'Pause'
+        self.controller.poll()
+        transport.state = 'AutoClean'
+        self.controller.poll()
+        self.assertEqual([action for _, action in transport.sent], ['goto'])
 
     def test_unqualified_spatial_command_is_disabled(self):
         transport = FakeTransport()
@@ -231,6 +309,31 @@ class MapStateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             stream.store_frame({'kind': 'map', 'metadata_i32': (0,0,0,0,100,100),
                                 'cells_with_padding': b'1234'}, time.time(), 'live')
+
+    def test_bad_raster_frame_does_not_end_stream_and_disables_map_commands_until_valid(self):
+        stream = MapStream('192.168.1.50')
+        valid = bytes.fromhex(FIXTURES['packets']['map'][0])
+        stream.consume(valid)
+        before = stream.snapshot()
+        invalid = bytearray(valid)
+        struct.pack_into('<i', invalid, 12 + 4 * 4, 4096)
+        struct.pack_into('<I', invalid, len(invalid)-4, sum(invalid[:-4]) & 0xffffffff)
+        stream.consume(invalid)
+        snapshot = stream.snapshot()
+        self.assertFalse(snapshot['map_valid'])
+        self.assertEqual(snapshot['rejected_maps'], 1)
+        self.assertEqual(snapshot['version'], before['version'])
+        self.assertEqual(snapshot['last_frame_at'], before['last_frame_at'])
+        stream.set_firmware_compatibility(True)
+        stream.info['connection'] = 'connected'
+        with self.assertRaises(ValueError):
+            stream.validate_command('goto', {'map_version': snapshot['map']['frame_id'], 'points': [[0,0]]})
+        stream.consume(valid)
+        self.assertTrue(stream.snapshot()['map_valid'])
+        damaged = bytearray(valid)
+        damaged[-1] ^= 1
+        with self.assertRaises(ValueError):
+            stream.consume(damaged)
 
 
 class GeometryTests(unittest.TestCase):

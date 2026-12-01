@@ -12,6 +12,10 @@ from okami_local.maps import MAGIC, TAGS, MAX_FRAME, decode_frame, iter_frames
 from .geometry import project_navigation, protocol_to_raster
 
 
+class InvalidMapRaster(ValueError):
+    """A framed and checksummed map has no usable raster."""
+
+
 class MapStream:
     def __init__(self, host, recording=None):
         self.host = host
@@ -25,7 +29,7 @@ class MapStream:
         self.socket = None
         self.info = {'connection': 'stopped', 'frames': 0, 'last_frame_at': None,
                      'last_map_at': None, 'version': None, 'map': None, 'error': None,
-                     'source': None, 'trajectory_points': 0,
+                     'source': None, 'map_valid': False, 'rejected_maps': 0, 'trajectory_points': 0,
                      'trajectory': None, 'cleaning_lines': None, 'recording_error': None}
 
     def set_firmware_compatibility(self, supported):
@@ -49,7 +53,7 @@ class MapStream:
     def validate_command(self, action, parameters):
         with self.lock:
             grid = self.info['map']
-            if (not self.firmware_supported or self.info['source'] != 'live' or not grid or
+            if (not self.firmware_supported or not self.info['map_valid'] or self.info['source'] != 'live' or not grid or
                     self.info['connection'] != 'connected' or
                     not self.info['last_frame_at'] or time.time()-self.info['last_frame_at'] > 6):
                 raise ValueError('Нет свежей проверенной карты')
@@ -112,7 +116,7 @@ class MapStream:
         with self.lock:
             value = dict(self.info)
             value['navigation'] = None
-            if self.firmware_supported and value['map'] and value['source'] == 'live':
+            if self.firmware_supported and value['map_valid'] and value['map'] and value['source'] == 'live':
                 trajectory, lines = value['trajectory'], value['cleaning_lines']
                 points = trajectory['points'] if trajectory and trajectory['source'] == 'live' else []
                 groups = lines['groups'] if lines and lines['source'] == 'live' else []
@@ -147,10 +151,21 @@ class MapStream:
 
     def consume(self, raw):
         frame = decode_frame(raw)
-        self.store_frame(frame, time.time(), 'live')
+        try:
+            self.store_frame(frame, time.time(), 'live')
+        except InvalidMapRaster:
+            with self.lock:
+                self.info['map_valid'] = False
+                self.info['rejected_maps'] += 1
 
     def store_frame(self, frame, now, source):
         with self.lock:
+            if frame['kind'] == 'map':
+                width, height = frame['metadata_i32'][4:6]
+                cells = frame['cells_with_padding']
+                if not (0 < width <= 4096 and 0 < height <= 4096 and width*height <= len(cells)):
+                    self.info['map_valid'] = False
+                    raise InvalidMapRaster('Размеры карты не соответствуют растру')
             self.info.update(frames=self.info['frames']+1, last_frame_at=now)
             if frame['kind'] == 'traj':
                 previous = self.info['trajectory']
@@ -165,13 +180,9 @@ class MapStream:
                 self.info['cleaning_lines'] = {'groups': frame['groups'], 'received_at': now, 'source': source,
                     'count': sum(map(len, frame['groups'])), 'version': hashlib.sha256(repr(frame['groups']).encode()).hexdigest()}
             if frame['kind'] == 'map':
-                width, height = frame['metadata_i32'][4:6]
-                cells = frame['cells_with_padding']
-                if not (0 < width <= 4096 and 0 < height <= 4096 and width*height <= len(cells)):
-                    raise ValueError('Размеры карты не соответствуют растру')
                 cells = cells[:width*height]
                 self.info.update(version=hashlib.sha256(cells+struct.pack('<6i', *frame['metadata_i32'])).hexdigest(),
-                    last_map_at=now, source=source,
+                    last_map_at=now, source=source, map_valid=True,
                     map={'width': width, 'height': height, 'metadata': frame['metadata_i32'],
                          'frame_id': hashlib.sha256(struct.pack('<4i', *frame['metadata_i32'][2:])).hexdigest()[:24],
                          'cells_base64': base64.b64encode(cells).decode(),
@@ -229,7 +240,8 @@ class MapStream:
                         del buffer[:size]
         except (OSError, ValueError) as error:
             with self.lock:
-                self.info.update(connection='error', error=str(error))
+                if not self.stop_event.is_set():
+                    self.info.update(connection='error', error=str(error))
         finally:
             if recording:
                 recording.close()
